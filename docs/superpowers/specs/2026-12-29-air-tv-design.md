@@ -39,7 +39,7 @@ AIR_TV 让飞牛 NAS 通过局域网 ADB 独立连接家里的安卓电视，实
 - Docker、数据库、复杂 Web 框架。
 - 绕过 Home Assistant 直连米家云，或增加本地红外发射器。
 - 在电视端安装 APK、root、修改电视固件、使用 root 权限运行 NAS 服务。
-- 未由 HA 提供实体的方向键、确认、返回、主页、菜单、数字键。
+- 凭空编造未在 HA 遥控键表中的按键。
 - 第一阶段引入软件转码。
 
 ### 2.4 成功的样子
@@ -58,8 +58,8 @@ AIR_TV 让飞牛 NAS 通过局域网 ADB 独立连接家里的安卓电视，实
 | 采集 | 官方 scrcpy-server standalone `raw_stream=true`；不使用 scrcpy 客户端二进制 |
 | 视频链路 | Go → FFmpeg（仅 copy）→ MediaMTX（WebRTC，HLS 可选回退）→ 浏览器 |
 | 认证 | 页面/API 走 fnOS 统一网关（Unix Socket）；生产不开放固定 TCP 端口 |
-| 遥控 | 浏览器 → Go → HA REST → `xiaomi_home` → 小爱音箱 Pro → 红外 → 电视 |
-| 遥控第一版 | 8 个基础动作；电源只有一个切换按钮；不做方向键 |
+| 遥控 | 浏览器 → Go → HA REST → `xiaomi_miot`（兼容 `xiaomi_home`）→ 小爱音箱 Pro → 红外 → 电视 |
+| 遥控第一版 | 15 个核心动作（电源/信源/静音/上下左右/确认/返回/主页/菜单/音量±/频道±）；主用 `select.select_option` |
 | 构建 | GitHub Actions 流水线；所有交付 FPK 只能由流水线产出 |
 | 数据 | JSON 配置，无数据库；配置/日志/截图使用 fnOS `TRIM_*` 目录 |
 | 电视重启 | 自动重连场景暂不阻塞本期验收；保留重连，但不承诺无条件自动恢复 |
@@ -102,7 +102,7 @@ AIR_TV 让飞牛 NAS 通过局域网 ADB 独立连接家里的安卓电视，实
 | 方案 | 说明 | 取舍 |
 |---|---|---|
 | 直接调用米家云 | Go 直接做小米账号/云协议 | 依赖逆向接口和账号凭据，不可靠、不合规；拒绝 |
-| Home Assistant REST + `xiaomi_home` | Go 调 HA 服务，HA 调小爱音箱 Pro | 已有集成和实体；安全边界清晰；采用 |
+| Home Assistant REST + `xiaomi_miot`（兼容 `xiaomi_home`） | Go 调 HA 服务，HA 调小爱音箱 Pro 58 键红外表 | 完整支持方向键/确认/主页；安全边界清晰；采用 |
 | 本地红外发射器 | NAS 接红外硬件 | 需要额外硬件；不做 |
 
 **选择 HA REST。** 浏览器不直接访问 HA，不接触令牌；Go 只调用固定动作白名单。详细界面、接口合同、实体映射见 `docs/remote-control.md`。
@@ -126,25 +126,31 @@ AIR_TV 让飞牛 NAS 通过局域网 ADB 独立连接家里的安卓电视，实
                       └─ 状态机 / 配置 / 日志 / HTTP API
 
 浏览器（fnOS 网关 /app/airtv）
-  └─ Go /api/v1/remote/* → HA REST → xiaomi_home → 小爱音箱 Pro → 红外 → 电视
+  └─ Go /api/v1/remote/* → HA REST → xiaomi_miot（兼容 xiaomi_home）→ 小爱音箱 Pro → 红外 → 电视
 ```
 
 ### 5.1 模块
 
-| 模块 | 职责 |
-|---|---|
-| DeviceManager | 设备配置、连接状态、连接/断开语义 |
-| ADBManager | 独立 ADB server、`adb connect`、授权状态、forward、命令超时 |
-| CaptureManager | 启动/停止 scrcpy-server，读取 raw H.264，读取字节健康 |
-| StreamManager | FFmpeg 与 MediaMTX 的生命周期、WHEP/HLS 代理、状态 |
-| RemoteManager | 遥控动作注册表、HA 适配器、实体映射、令牌保护 |
-| ConfigManager | JSON 读取/校验/迁移/原子保存 |
-| MonitorManager | 子进程 watchdog、状态汇总、自动重连调度 |
-| LogManager | 结构化日志、轮转、子进程 stderr 归档 |
-| APIHandler | `/api/v1/*`、静态前端、网关身份上下文 |
-| Web UI | 原生 HTML/CSS/JS，嵌入 Go 二进制 |
+源码采用标准 Go 布局（`web/embed.go` 位于 `web/` 同级，满足 Go `//go:embed` 禁止跨上级目录的约束）：
 
-`APIHandler` 不直接拼命令或操作进程；`ADBManager` 不处理 HTTP；`CaptureManager` 不写配置。组件之间用明确的接口和状态快照交互。
+| 包 / 模块 | 职责 |
+|---|---|
+| `internal/adb` | 独立 ADB server（`-P`）、`-s <serial>` 目标绑定、`adb connect`/授权探测、`forward`、`exec-out` 二进制截图、命令超时 |
+| `internal/capture` | `scrcpy-server` 参数生成（含 `scid`）、本机 TCP 取流代理、H.264 SPS 实际分辨率与变更探测 |
+| `internal/stream` | FFmpeg copy 参数、MediaMTX 配置渲染（信令 loopback + ICE UDP 拆分）、WHEP/HLS 同源代理 |
+| `internal/pipeline` | 串行 reconcile 状态机、重连退避、无数据 watchdog 与电视息屏探测 |
+| `internal/proc` | 子进程独立进程组启动与 SIGTERM→SIGKILL 优雅回收 |
+| `internal/state` | `desired_state` 持久化（`$TRIM_PKGVAR/state.json`） |
+| `internal/remote` | 遥控动作注册表、HA 适配器（`select`/`button`/`number`）、实体映射、令牌保护 |
+| `internal/config` | JSON 读取/校验/迁移/原子保存、外部二进制依赖预检 |
+| `internal/screenshot` | 共享目录截图原子保存（毫秒时间戳）、列表、防路径穿越读取 |
+| `internal/logging` | `log/slog` 结构化日志、大小轮转、子进程 stderr 有界归档 |
+| `internal/app` | `TRIM_*` 与 `TRIM_DATA_SHARE_PATHS` 路径解析、真实 Backend 装配、配置热更新与回滚 |
+| `internal/api` | `/api/v1/*` 与 `/stream/*` 路由、`/app/airtv` 网关前缀兼容、`Origin` 校验、强类型状态响应 |
+| `web` | 原生 HTML/CSS/JS 与 `web/embed.go` 嵌入式静态处理器 |
+| `internal/packaging` | `packaging/fnos/airtv` 清单、权限、网关与脚本自动化校验 |
+
+`api` 不直接拼命令或操作进程；`adb` 不处理 HTTP；`capture` 不写配置。组件之间用明确的接口和状态快照交互。
 
 ### 5.2 进程模型
 
@@ -159,11 +165,11 @@ AIR_TV 让飞牛 NAS 通过局域网 ADB 独立连接家里的安卓电视，实
 ### 6.1 ADB 与电视连接
 
 - 用户配置电视 IP（单播地址）和 ADB 端口（`1–65535`，默认 5555）。只允许私有/局域网地址，拒绝公网和组播。
-- ADB server 使用 AIR_TV 自己的独立端口，只绑定 127.0.0.1，退出时回收；不使用 `adb -a`。
-- ADB 私钥放在 `$TRIM_PKGHOME/.android/`，权限 `0600`，不进日志、不进仓库。
+- ADB server 使用 AIR_TV 自己的独立端口（`-P <server_port>` / `ANDROID_ADB_SERVER_PORT`，不与电视端口混淆），只绑定 127.0.0.1，所有面向设备的命令都显式携带 `-s <ip>:<port>` 避免多设备冲突，退出时回收；不使用 `adb -a`。
+- ADB 私钥放在 `$TRIM_PKGHOME/.android/`，通过给 `adb` 子进程注入 `HOME=$TRIM_PKGHOME` 实现隔离（目录 `0700`、私钥 `0600`），不进日志、不进仓库。
 - 首次连接必须由用户在电视上确认“允许 USB 调试”；应用不得绕过或静默接受。UI 需要显示“等待电视确认”的可操作状态。
 - 只支持标准 `adb connect`。Android 11+ 无线调试配对如目标电视需要，先作为兼容性决策记录，不默认做配对 UI。
-- 连接状态至少区分：stopped、connecting、authorization_required、online、offline、error。
+- 连接与运行状态至少区分：`stopped`、`connecting`、`awaiting_authorization`、`starting`、`streaming`、`screen_off`、`backoff`、`offline`、`error`。
 - 用户“连接/断开设备”和“启动/停止采集”共用同一个 desired-state；不要出现互相矛盾的两种状态。
 - desired-state 要持久化到 `$TRIM_PKGVAR/state.json`：首次安装默认 `running`；用户点击停止后写 `stopped`，之后 app 启动/NAS 重启不得偷偷恢复采集，直到用户再次启动。`desired_state=running` 时，app 启动/NAS 重启自动恢复采集。`service.auto_start` 不再作为配置字段，避免两套语义打架。
 - 电视重启后的自动恢复：保留重连逻辑，但用户已确认暂不阻塞本期；文档/UI 不承诺“重启后无条件自动恢复”，具体限制待后置真机验证。
@@ -181,6 +187,7 @@ AIR_TV 让飞牛 NAS 通过局域网 ADB 独立连接家里的安卓电视，实
 必须使用官方 scrcpy-server standalone 模式。参数基线：
 
 ```text
+scid=<8位随机十六进制>
 tunnel_forward=true
 audio=false
 control=false
@@ -190,23 +197,26 @@ video_codec=h264
 max_size=<1280|1920|3840>
 max_fps=<15|25|30>
 video_bit_rate=<2..12 Mbps>
+video_codec_options=i-frame-interval=2,repeat-previous-frame-after:long=100000
 ```
 
-- `tunnel_forward=true` 配合 `adb forward tcp:<loopback-port> localabstract:scrcpy`；Go 连接本机回环端口读取 H.264。
+- `tunnel_forward=true` 配合 `adb forward tcp:<loopback-port> localabstract:scrcpy_<scid>`；**`adb shell app_process` 的 stdout/stderr 只作为组件日志异步读取**，Go 必须主动 `net.Dial("tcp", "127.0.0.1:<loopback-port>")` 读取原始 H.264 流，并处理 `adb forward` 在 server 尚未绑定 socket 前先 accept 后立即 EOF 的短退避重试。
 - 不启用 audio/control socket；不使用 `--record` 文件再转流；不使用 scrcpy 客户端二进制。
 - `scrcpy-server.jar` 固定版本并校验 SHA-256；server 参数版本必须与 jar 一致。同一版本要固定到构建锁文件。
-- 新浏览器连接要尽快拿到关键帧：评估 `video_codec_options=i-frame-interval=2`，避免 scrcpy 默认 10 秒关键帧间隔导致新观众长时间黑屏；若电视编码器不支持，记录并采用可行方案。
+- **首帧与静止画面处理**：Android `SurfaceEncoder` 默认仅在画面变化时输出新帧。默认评估 `i-frame-interval=2`（避免默认 10 秒 GOP 导致新观众黑屏）与 `repeat-previous-frame-after:long=100000`（100ms 重复静止帧），必须在 Phase 0 实测电视完全静止画面下是否仍能正常出流与秒出首帧；若电视编码器不接受某选项，记录并调整。
 - `raw_stream=true` 没有设备侧 PTS。FFmpeg 用 wallclock 时间戳（或等价策略）生成连续单调时间戳，必须真机验证不出现快进、停顿或漂移。
-- 旋转/分辨率变化、SPS/PPS 变化导致 FFmpeg/MediaMTX 不兼容时，重启整条采集管线；不要在播放中拼接不同分辨率。
-- 进程存活不等于出流正常：MonitorManager 要有保守的无数据 watchdog。电视息屏/休眠应有明确状态，不能无休止重启。
-- `max_size` 映射：720P→1280，1080P→1920，4K→3840。4K 是否可用取决于电视硬件编码器，失败要显示明确错误，不能假装支持。
+- 在 Go 流转发链路中接入 H.264 SPS 探测（`ProbeSPS`），提取实际宽高回填状态接口；检测到旋转/分辨率变化或 SPS/PPS 变化导致不兼容时，重启整条采集管线，不要在播放中拼接不同分辨率。
+- 进程存活不等于出流正常：要有保守的无数据 watchdog，并结合 `adb shell dumpsys power` 等探测区分“电视息屏/休眠（`screen_off`）”与“真正断流”，避免静态画面或息屏触发无休止重启。
+- `max_size` 映射：720P→1280，1080P→1920，4K→3840。4K 是否可用取决于电视硬件编码器，失败要显示明确错误并自动回滚到先前可工作的配置，不能假装支持。
 
 ### 6.3 FFmpeg 与 MediaMTX
 
 - Go 读取 scrcpy TCP 的原始 H.264，写到 FFmpeg 的 stdin。
-- FFmpeg 只做 H.264 copy 封装/转发：`-f h264 -use_wallclock_as_timestamps 1 -i pipe:0 -an -c:v copy -f flv rtmp://127.0.0.1:<port>/airtv`（具体参数实现时按真机验证调整）。**禁止默认转码**。
-- 本机 RTMP path 固定为 `airtv`。MediaMTX 的 RTMP、RTSP、API 等接口只绑 127.0.0.1。
-- 浏览器通过同源代理访问 WHEP 信令；MediaMTX 必须启用读取鉴权或等价机制，不能暴露其 Web UI / API 给局域网直接访问。
+- FFmpeg 只做 H.264 copy 封装/转发：`-fflags nobuffer -probesize 32768 -analyzeduration 500000 -f h264 -use_wallclock_as_timestamps 1 -i pipe:0 -an -c:v copy -f flv rtmp://127.0.0.1:<port>/airtv`（调低输入探测以压缩首帧延迟；具体参数以 Phase 0 真机为准）。如 Phase 0 发现 FLV/RTMP 对 raw H.264 存在兼容或首帧延迟问题，可切换为本机 RTSP TCP 推流（`-f rtsp -rtsp_transport tcp rtsp://127.0.0.1:<port>/airtv`），同样只做 `-c:v copy`。**禁止默认转码**。
+- 本机发布 path 固定为 `airtv`。MediaMTX 必须拆分网络绑定：
+  - **仅绑定 `127.0.0.1`**：RTMP、RTSP、API（如启用）、WebRTC HTTP 信令端口、HLS HTTP 端口；
+  - **局域网可达**：仅 WebRTC ICE UDP 媒体端口（如 `:8189`），并配置 `webrtcTrustedProxies: [127.0.0.1]`。
+- 浏览器通过 Go 的同源反代端点（`./stream/whep` 及可选 `./stream/hls/*`）访问流：Go 负责注入 MediaMTX 内部 Basic Auth 读取凭据，并在 WHEP `201 Created` 响应中重写 `Location` 头以保留前缀。MediaMTX 必须启用内部读取鉴权，不能暴露其 Web UI / API 给局域网直接访问。
 - WebRTC 为主；如 H.264 profile/浏览器兼容性不满足，按第 7 节风险验证 HLS 回退（HLS 可接受有延迟，不宣传为实时首选）。
 - 第一期禁用公网 STUN/TURN，不提供公网/远程观看。
 - MediaMTX 运行时配置（含随机凭据）写到 `$TRIM_PKGTMP/`，`0600`，退出时删除；日志不得输出密码。
@@ -228,31 +238,35 @@ video_bit_rate=<2..12 Mbps>
 - IP、端口、枚举、实体映射全部校验；非法值回退安全默认并报告错误。绝不把配置字符串拼进 shell。
 - 写入采用临时文件 → 写入 → 原子重命名；并发更新串行化。
 - HA 令牌单独存 `$TRIM_PKGETC/ha-token`（0600），不进 `config.json`、不回传浏览器、不进日志。
-- 配置修改先校验再应用；影响采集的修改必须走受控重启；启动失败回滚到旧配置/旧管线。
-- 所有路径来自 `TRIM_PKGETC`、`TRIM_PKGVAR`、`TRIM_PKGTMP`、`TRIM_PKGHOME`、`TRIM_APPDEST`，不硬编码 `/vol*`。
+- 配置修改先校验再应用；仅修改遥控配置不得重启视频采集管线；影响采集/设备的修改必须走受控重启，新管线启动失败时自动回滚到先前可工作的旧配置/旧管线。
+- 所有路径来自 `TRIM_PKGETC`、`TRIM_PKGVAR`、`TRIM_PKGTMP`、`TRIM_PKGHOME`、`TRIM_APPDEST` 及 `TRIM_DATA_SHARE_PATHS`（截图共享目录），不硬编码 `/vol*`。
 - 升级不能删除配置和截图；卸载默认保留用户截图（若提供删除，必须向导明确告知）。
 - 第一版不做截图删除：不提供 DELETE API 或删除按钮。用户可在共享目录中自行管理文件；不做自动清理，也没有保留数量上限。
 
-### 6.5 HTTP API
+### 6.5 HTTP API 与同源流代理
 
-业务接口统一在 `/api/v1/`，全部经 fnOS 网关，同源。主要接口：
+业务接口统一在 `/api/v1/`，流媒体同源代理挂在 `/stream/`，全部经 fnOS 统一网关。Go 路由层兼容网关保留 `/app/airtv` 前缀转发与本地无前缀访问，前端请求统一使用相对路径（`./api/v1/...`、`./stream/...`）。主要接口：
 
 | 方法与路径 | 用途 |
 |---|---|
-| `GET /api/v1/status` | 设备、采集、流、最近错误、实际分辨率/帧率、版本 |
+| `GET /api/v1/status` | 强类型状态快照：设备、采集（含实际宽高/帧率）、流、最近错误、版本、同源 WHEP/HLS 相对地址 |
 | `GET /api/v1/config` | 读取配置（不返回 HA 令牌） |
-| `PUT /api/v1/config` | 校验并保存配置，必要时触发受控重启 |
+| `PUT /api/v1/config` | 校验并保存配置；影响采集/设备时受控重启并支持失败回滚；仅改遥控时不重启采集 |
 | `POST /api/v1/service/start\|stop\|restart` | 控制采集管线 |
 | `POST /api/v1/device/connect\|disconnect` | 设备连接（与管线 desired-state 同一状态机） |
+| `POST /api/v1/device/test` | 测试电视 ADB 连通与授权状态（不改变持久化 desired-state） |
 | `POST /api/v1/screenshots` | 手动截图 |
 | `GET /api/v1/screenshots` | 历史截图列表 |
 | `GET /api/v1/screenshots/{name}` | 读取截图（文件名严格校验） |
-| `GET /api/v1/remote` | 遥控能力/配置状态（无令牌、无实体 ID） |
-| `POST /api/v1/remote/actions` | 固定动作 `{"action":"volume_up"}` |
+| `GET /api/v1/remote` | 遥控能力/配置状态（无令牌、无实体 ID、无原始 option） |
+| `POST /api/v1/remote/actions` | 固定动作 `{"action":"left"}` |
 | `POST /api/v1/remote/test` | 测试 HA 根 API |
-| `PUT /api/v1/remote/config` | 写 HA 地址/令牌（令牌只进不出） |
+| `PUT /api/v1/remote/config` | 写 HA 地址/令牌并热重载适配器（令牌只进不出，不重启采集） |
+| `POST/PATCH/DELETE/OPTIONS /stream/whep[/*]` | WHEP 同源反代至 `127.0.0.1` MediaMTX，注入内部 Basic Auth 并重写 `Location` |
+| `GET/HEAD /stream/hls/*` | 可选 HLS 回退同源反代至 `127.0.0.1` MediaMTX，注入内部 Basic Auth |
 
-- 写操作幂等或有明确状态约束；返回当前状态与稳定错误码，不返回虚假成功。
+- 写操作幂等或有明确状态约束；返回当前状态与稳定错误码，不返回虚假成功。所有写操作校验 `Origin`，拒绝跨源伪造；不使用 CORS `*`。
+- HTTP 响应设置 CSP（含 `frame-ancestors 'self'` 以允许 fnOS 桌面 iframe 嵌入）、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`。
 - 状态查询可轮询；SSE/WebSocket 只作为通知优化，不改变状态真源。所有长连接处理客户端断开/网关超时。
 - 错误返回稳定 code + 简短中文 message；不暴露内部路径、敏感配置、完整 stderr。
 - 入站 API 不做通用命令执行、任意 URL 拉流或任意文件读取；不暴露 pprof/调试端口。
@@ -263,7 +277,7 @@ video_bit_rate=<2..12 Mbps>
 
 1. **顶部状态栏**：电视名称、IP、连接状态、当前分辨率、当前帧率、版本/服务状态。
 2. **实时画面**：16:9 视频，自适应；全屏/剧场模式；手动刷新播放器；画面状态提示。
-3. **遥控器**：宽屏为画面右侧 320–360px 卡片；窄屏为抽屉；全屏时右上角有按钮打开抽屉。第一版只显示 8 个基础动作（电源、信源、音量 −/+、静音/取消静音、频道 −/+），电源只有一个切换按钮，不显示方向键。
+3. **遥控器**：宽屏为画面右侧 320–360px 卡片；窄屏为抽屉；全屏时右上角有按钮打开抽屉。第一版主面板显示 15 个核心动作（电源、信源、静音、十字方向键上/下/左/右 + 确认、返回/主页/菜单、音量 −/+、频道 −/+），电源只有一个切换按钮；数字键、播放控制等其余已存在键表动作预留扩展。
 4. **设置**：电视 IP / ADB 端口、分辨率、帧率、码率、采集管线启动/停止/重启、HA 地址/令牌/测试连接。
 
 界面要点：
@@ -279,19 +293,19 @@ video_bit_rate=<2..12 Mbps>
 
 - 用 `adb exec-out screencap -p` 在电视端生成 PNG，Go 接收保存；不从 H.264 解码取帧。
 - 保存到声明的共享目录 `airtv/screenshots`；先写临时文件，校验成功后原子重命名。
-- 文件名用时间戳，不使用用户输入；读取时严格校验，拒绝路径穿越。第一版不提供删除界面/接口，也不自动清理，历史截图无数量上限（共享目录可由用户自行管理）。
+- 文件名用毫秒级时间戳（`YYYYMMDD-HHMMSS-mmm.png`）防同秒连点覆盖，不使用用户输入；读取时严格校验，拒绝路径穿越。第一版不提供删除界面/接口，也不自动清理，历史截图无数量上限（共享目录可由用户自行管理）。
 - 截图是敏感数据：不进日志、不上传外部、不做 AI 分析；截图服务只在网关登录后可用。
 
 ### 6.8 遥控器
 
 详细界面、动作表、实体映射、API 合同见 `docs/remote-control.md`。必须遵守：
 
-- 浏览器 → Go `/api/v1/remote/*` → HA REST → `xiaomi_home` → 小爱音箱 Pro → 红外 → 电视。浏览器不直接访问 HA，不接触令牌。
-- 固定动作白名单：`power`、`volume_up`、`volume_down`、`channel_up`、`channel_down`、`mute_on`、`mute_off`、`input_switch`。预留 `power_off`、`volume_step_up`、`volume_step_down`。
-- 实体映射只在服务端；默认来自用户给出的 `miir.tv.ir01` 实体；配置可改，前端不传实体 ID。
-- HA 的 button/number 状态永远是 `unknown`：界面不显示推断状态；只显示“已提交到 HA”。电源只做一个切换按钮（`turn_on_a_2_5`），不显示开机/关机双键。
+- 浏览器 → Go `/api/v1/remote/*` → HA REST → `xiaomi_miot`（兼容 `xiaomi_home`）→ 小爱音箱 Pro → 红外 → 电视。浏览器不直接访问 HA，不接触令牌。
+- 固定动作白名单：第一版主面板 15 个核心动作（`power`、`input_switch`、`mute`、`up`、`down`、`left`、`right`、`ok`、`back`、`home`、`menu`、`volume_up`、`volume_down`、`channel_up`、`channel_down`）；其余键表动作（数字、播放等）预留扩展。
+- 实体与选项映射只在服务端：默认主用 `xiaomi_miot` 的 `select.remote_ir_1936366888175165441`（`select.select_option`，注意如 `NAVIGATE_LEFT`、`HOMEPAGE` 等英文 option 精确值），并兼容 `xiaomi_home` 的 `button.press` / `number.set_value`；配置可改，前端不传实体 ID 或原始 option。
+- 红外单向无状态：`select` 发键后仅短暂显示选项名随即恢复 `unknown`；界面不显示推断状态，只显示“已提交到 HA”。电源只做一个切换按钮，不显示开机/关机双键。
 - 不自动重试（红外命令不幂等）；一次只允许一个 in-flight 命令；超时显示“未确认”。
-- HA 未配置、令牌无效、HA 不可达、实体缺失、米家云异常都要有明确错误，且不影响采集管线。
+- HA 未配置、令牌无效、HA 不可达、实体缺失、option 被拒（400）、米家云异常都要有明确错误，且不影响采集管线。
 - HA 令牌只存 `$TRIM_PKGETC/ha-token`（0600）；API 只返回 configured，不回传。请求带 `Authorization: Bearer`；禁止跨 host 重定向、校验 TLS。
 - 未配置 HA 时显示“尚未配置 Home Assistant → 去设置”，不显示无效按钮。
 - 当前开发电脑没有连接 HA：只用 `httptest` 假 HA 验证，真实联调等用户提供地址和令牌；不得称已联调。
@@ -301,10 +315,10 @@ video_bit_rate=<2..12 Mbps>
 - 源码目录与 fnOS 包目录分离；流水线组装 `packaging/fnos/airtv` 后调用官方 `fnpack`，不手工 zip FPK。
 - 打包目录结构：`manifest`、`ICON.PNG`、`ICON_256.PNG`、`app/ui/config`、`app/ui/images/`、`cmd/*`、`config/privilege`、`config/resource`、`wizard/`。
 - manifest：`appname=airtv`、`display_name=AIR_TV`、`source=thirdparty`、`desktop_uidir=ui`、`desktop_applaunchname=airtv.main`、`platform=x86`。
-- 不声明 `service_port`（使用统一网关）；`checkport=false`。入口：`type=iframe`, `gatewayPrefix=/app/airtv`, `gatewaySocket=airtv.sock`, `url=/app/airtv`, `allUsers=true`。
+- 不声明 `service_port`（使用统一网关）；`checkport=false`。入口：`type=iframe`, `gatewayPrefix=/app/airtv`, `gatewaySocket=airtv.sock`, `url=/app/airtv`, `allUsers=true`。`airtv.sock` 位于 `$TRIM_APPDEST/airtv.sock`，权限须确保 fnOS 统一网关进程可读写（不可盲目设 `0600`，需按目标 fnOS 网关用户/组验证最小权限）。
 - `config/privilege` 使用 `run-as=package` 专用包用户，不申请 root、USB、视频设备权限。
 - `config/resource` 声明共享目录 `data-share`：`airtv/screenshots`。
-- `cmd/main` 只处理 `start|stop|status`；`status` 未运行时退出码 3；启动失败写 `TRIM_TEMP_LOGFILE`。不得使用宽泛 `pkill`。
+- `cmd/main` 只处理 `start|stop|status`；`status` 未运行时退出码 3；`stop` 向 Go 发送 SIGTERM 并等待其回收全部子进程组（超时后再强杀）；启动失败写 `TRIM_TEMP_LOGFILE`。不得使用宽泛 `pkill`。
 - 不安装 systemd unit/cron/launchd，不修改系统网络/防火墙；使用 fnOS 应用生命周期。
 - NAS 开机后 fnOS 是否自动启动应用、行为如何，需要真机验证并记录。
 - 第一期只做 x86；不提供 arm64 产物。
@@ -327,7 +341,9 @@ video_bit_rate=<2..12 Mbps>
 | raw H.264 无 PTS 导致时序问题 | 卡顿/快进 | FFmpeg wallclock 时间戳真机验证 |
 | 浏览器 H.264 profile 不兼容 WebRTC | 黑屏/无法播放 | Phase 0 验证 WHEP；必要时验证 HLS 回退，不默认转码 |
 | iframe 全屏 API 受限 | 无法真正全屏 | 验证 fnOS iframe；降级为应用内剧场模式 |
-| 新观众拿不到关键帧 | 首屏黑屏 | 评估 `i-frame-interval=2`；必要时调整编码参数 |
+| 新观众拿不到关键帧 / 静止画面不出帧 | 首屏黑屏、RTMP 超时或 watchdog 误重启 | Phase 0 实测静止画面，评估 `i-frame-interval=2` 与 `repeat-previous-frame-after:long=100000`；调低 FFmpeg probesize/analyzeduration；结合息屏探测避免误杀 |
+| fnOS 统一网关路径前缀与 Socket 权限不匹配 | 404 或 502 Permission denied | 服务端兼容 `/app/airtv` 前缀剥离、前端走相对路径；目标 fnOS 验证网关运行用户/组与 `airtv.sock` 权限 |
+| Linux 第三方二进制兼容（glibc `adb` / 静态 `ffmpeg`） | 缺少动态库无法启动或误用不兼容许可证 | 锁定 `versions.env` 前在目标 fnOS/同 glibc 环境验证 `adb` 与静态 `ffmpeg`，随包保留许可证 |
 | 4K 电视编码器不支持 | 设置 4K 失败 | 检测错误并提示；实际能力为准 |
 | HA 未连接、米家云依赖 | 遥控不可用 | 只做假 HA 测试；联调等用户提供；错误明确，不影响采集 |
 | 运行资源占用 | 高 CPU/内存 | 默认不转码；记录 1080P30 4 Mbps 的 CPU/RSS 基线 |
@@ -366,7 +382,7 @@ video_bit_rate=<2..12 Mbps>
 - 电视只有 `/data/local/tmp` 的 scrcpy-server jar，没有安装额外 APK。
 - 未登录拿不到页面/API；局域网直连 MediaMTX 拿不到视频；已登录 fnOS 用户按设计允许访问。
 - 记录 1080P30 4 Mbps 的 CPU/RSS 基线，默认链路无软件转码。
-- HA：等用户提供地址和令牌后验证 8 个基础动作、错误提示、无状态反馈、不重试；否则只能报告假 HA 结果。
+- HA：等用户提供地址和令牌后验证 15 个核心动作（含 `NAVIGATE_LEFT`/`HOMEPAGE` 与连按同键）、错误提示、无状态反馈、不重试；否则只能报告假 HA 结果。
 
 默认验收阈值（除非真机证据表明不合理，否则按此写 pass/fail）：
 
@@ -380,9 +396,9 @@ video_bit_rate=<2..12 Mbps>
 0. 当前工作区（macOS 开发机）没有目标电视 / NAS 访问能力，仓库也还没有 `docs/phase0-report.md`。Phase 0 由用户配合在目标设备上执行，是阻塞产品代码的第一步；在它完成前只能写设计、接口草稿与假测试，不能假装已通过。
 1. 电视 ADB over TCP 可以 `adb connect` + `adb get-state` 返回 `device`。
 2. 首次授权必须用户在电视上确认；不做绕过。
-3. `scrcpy-server.jar` push 到 `/data/local/tmp`，`app_process` 以 shell 启动，raw H.264 可接收。
+3. `scrcpy-server.jar` push 到 `/data/local/tmp`，`app_process` 以 shell 启动，经 `adb forward` 的本机 TCP 端口稳定接收 raw H.264，并验证**静止画面**下的出帧与首帧行为。
 4. 1080P/30 至少 30 分钟稳定出流。
-5. WHEP 浏览器播放；H.264 profile 接受；否则验证 HLS。
+5. 同源 WHEP 浏览器播放；H.264 profile 接受；验证 FFmpeg 封装（FLV/RTMP 或本机 RTSP 备选）与首帧延迟；否则验证 HLS。同时确认目标 fnOS 统一网关前缀转发与 Unix Socket 权限。
 6. 记录 `docs/phase0-report.md`。任何失败先上报并改方案，不静默换协议。
 7. 当前不阻塞、待后置：电视重启/断电后的自动重连。
 8. HA 不在此门槛内；无 HA 只做假测试，不宣称联调。
