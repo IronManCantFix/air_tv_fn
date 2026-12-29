@@ -93,9 +93,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build
+          # BUNDLE_ID pins the companion binaries (adb/ffmpeg/MediaMTX/scrcpy). A
+          # binary-only self update is refused unless these still match, because
+          # companions only change through a full .fpk installation.
+          BUNDLE_ID="$(sha256sum third_party/versions.env | cut -d' ' -f1)"
+          printf 'BUNDLE_ID=%s\n' "$BUNDLE_ID" >> "$GITHUB_ENV"
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
             -trimpath \
-            -ldflags "-s -w -X main.version=${PKG_VERSION} -X main.commit=${GITHUB_SHA}" \
+            -ldflags "-s -w -X main.version=${PKG_VERSION} -X main.commit=${GITHUB_SHA} -X main.bundleID=${BUNDLE_ID}" \
             -o build/airtv \
             ./cmd/airtv
 
@@ -107,12 +112,31 @@ jobs:
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         run: bash scripts/build-fnos.sh --unsigned --version "${PKG_VERSION}"
 
+      - name: Package self-update assets
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          set -euo pipefail
+          # Binary-only hot update payload: a small tarball plus a digest list, so the
+          # running app can replace itself without downloading the whole ~100 MB .fpk.
+          tar -czf dist/airtv-linux-amd64.tar.gz -C build airtv
+          (
+            cd dist
+            # Plain file names: the app matches its package by exact name.
+            sha256sum ./*.fpk airtv-linux-amd64.tar.gz > SHA256SUMS.txt
+          )
+          printf 'Self-update assets:\n'
+          ls -lh dist/airtv-linux-amd64.tar.gz dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+
       - name: Upload FPK build artifact
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: airtv-v${{ steps.version.outputs.pkg_version }}-x86_64-${{ github.sha }}
-          path: dist/airtv-*-x86_64*.fpk*
+          path: |
+            dist/airtv-*-x86_64*.fpk*
+            dist/airtv-linux-amd64.tar.gz
+            dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
 
@@ -162,9 +186,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build
+          # BUNDLE_ID pins the companion binaries (adb/ffmpeg/MediaMTX/scrcpy). A
+          # binary-only self update is refused unless these still match, because
+          # companions only change through a full .fpk installation.
+          BUNDLE_ID="$(sha256sum third_party/versions.env | cut -d' ' -f1)"
+          printf 'BUNDLE_ID=%s\n' "$BUNDLE_ID" >> "$GITHUB_ENV"
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
             -trimpath \
-            -ldflags "-s -w -X main.version=${PKG_VERSION} -X main.commit=${GITHUB_SHA}" \
+            -ldflags "-s -w -X main.version=${PKG_VERSION} -X main.commit=${GITHUB_SHA} -X main.bundleID=${BUNDLE_ID}" \
             -o build/airtv \
             ./cmd/airtv
 
@@ -214,6 +243,18 @@ jobs:
               --version "${PKG_VERSION}"
             printf 'RELEASE_SIGNED=false\n' >> "$GITHUB_ENV"
           fi
+
+      - name: Package self-update assets (tag release)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          tar -czf dist/airtv-linux-amd64.tar.gz -C build airtv
+          (
+            cd dist
+            # Plain file names: the app matches its package by exact name.
+            sha256sum ./*.fpk airtv-linux-amd64.tar.gz > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
 
       - name: Upload tag release artifact
         if: startsWith(github.ref, 'refs/tags/v')
@@ -325,8 +366,16 @@ jobs:
               f.write("\n".join(sections))
           PY
 
+          # Include the binary-only self-update payload alongside the .fpk.
+          DIST_ASSETS=()
+          for extra in dist/*.fpk dist/*.fpk.sha256 dist/airtv-linux-amd64.tar.gz dist/SHA256SUMS.txt; do
+            if [[ -f "$extra" ]]; then
+              DIST_ASSETS+=("$extra")
+            fi
+          done
+
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" "$FPK_FILE" "$SHA_FILE" --clobber
+            gh release upload "${RELEASE_TAG}" "${DIST_ASSETS[@]}" --clobber
             gh release edit "${RELEASE_TAG}" \
               --title "${RELEASE_TITLE}" \
               --target "${GITHUB_SHA}" \
@@ -335,7 +384,7 @@ jobs:
               --notes-file "$NOTES_FILE"
           else
             gh release create "${RELEASE_TAG}" \
-              "$FPK_FILE" "$SHA_FILE" \
+              "${DIST_ASSETS[@]}" \
               --title "${RELEASE_TITLE}" \
               --target "${GITHUB_SHA}" \
               --latest \

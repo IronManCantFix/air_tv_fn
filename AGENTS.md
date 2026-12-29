@@ -151,7 +151,7 @@ packaging/fnos/airtv/
 约定：
 
 - `appname=airtv`，`display_name=AIR_TV`，`source=thirdparty`，`desktop_uidir=ui`，`desktop_applaunchname=airtv.main`。
-- 以专用包用户运行（`config/privilege` 使用 `run-as=package`），不申请 root、USB、视频设备等不必要权限。
+- 以 root 运行（`config/privilege` 使用 `run-as=root`），这是**唯一为「一键原地热更新」放宽的权限**，取舍与防护见 `docs/adr/0002-self-update-as-root.md`；除此之外不申请 USB、视频设备等任何不必要权限，也不新增监听端口。
 - 需要用户看到和管理的截图使用 `config/resource` 的 `data-share` 声明 `airtv/screenshots`；除此之外不声明无关资源。
 - 通过 fnOS 统一网关接入桌面：`app/ui/config` 中使用 `type=iframe`，`gatewayPrefix=/app/airtv`，`gatewaySocket=airtv.sock`，`url=/app/airtv/`（末尾带 `/` 确保相对路径静态资源与 API 落在 `/app/airtv/` 下，后端对无斜杠 `/app/airtv` 自动 302 跳转）。生产服务监听该 Unix Socket，不开放固定 TCP 端口，因此 manifest 不声明 `service_port`，设置 `checkport=false`。网关的入口配置和 Socket 名称必须保持版本间稳定。
 - **每次打包版本号必须严格递增（+1）**：飞牛 fnOS 应用中心直接覆盖升级已安装应用时要求新包 `manifest` 的 `version` 严格高于当前已安装版本。每次打包必须使用三段数字版本号 `MAJOR.MINOR.PATCH`（如 `0.1.0` → `0.1.1` → `0.1.2`）并严格递增，不得复用相同版本号，否则用户无法直接更新。
@@ -257,7 +257,8 @@ packaging/fnos/airtv/
 3. **编译与版本递增**：`CGO_ENABLED=0`，为声明的架构构建；每次打包版本号必须严格 +1（`main` 分支与手动构建自动使用 `<manifest主次版本>.<GITHUB_RUN_NUMBER>`，如 `0.1.5` → `0.1.6`；`v*` tag 发布使用高于上一版本的语义化版本号），并将同一版本号与 git commit 注入 Go `main.version` / `main.commit` 及打包后的 `manifest`，确保飞牛应用中心可直接覆盖更新。
 4. **组装与打包**：流水线把 Go 二进制、第三方二进制、scrcpy-server.jar 和前端资源放入 fnOS 打包目录，使用官方 `fnpack` 生成 FPK；检查包内文件、权限、manifest、JSON 和许可证。
 5. **签名**：正式 release 使用受保护的 CI secret（`FNPACK_CERT` / `FNPACK_KEY`）中的 fnpack 开发者证书/私钥签名；PR 与 `main` 预发布（以及未配置证书时的测试 tag）使用无签名包并明确标记。禁止把私钥写入仓库或日志。
-6. **发布**：推送 `main`（或 `workflow_dispatch` / 语义化 `v*` tag）直接发布正式 GitHub Release（`v<PKG_VERSION>`，标为 `Latest`，不再发 `Pre-release`），自动基于上一个 `v*` 标签生成分类更新日志并附带 `.fpk`、`.sha256` 与完整变更对比链接。真实电视/fnOS 安装验收仍需人工完成并记录，不得用 CI 绿灯冒充实机通过。
+6. **发布**：推送 `main`（或 `workflow_dispatch` / 语义化 `v*` tag）直接发布正式 GitHub Release（`v<PKG_VERSION>`，标为 `Latest`，不再发 `Pre-release`），自动基于上一个 `v*` 标签生成分类更新日志并附带 `.fpk`、`.sha256`、`airtv-linux-amd64.tar.gz`、`SHA256SUMS.txt` 与完整变更对比链接。真实电视/fnOS 安装验收仍需人工完成并记录，不得用 CI 绿灯冒充实机通过。
+7. **一键热更新资产**：除完整 `.fpk` 外，每次发布必须同时产出 `airtv-linux-amd64.tar.gz`（仅含 `airtv` 二进制）与 `SHA256SUMS.txt`，并在编译时用 `-X main.bundleID=<third_party/versions.env 的 sha256>` 注入底层组件版本指纹。应用内热更新只替换 Go 二进制，bundle 不一致时必须拒绝并引导用户安装完整 `.fpk`；替换前必须对新二进制执行 `--version` 冒烟测试，并保留 `<exe>.bak`。
 
 执行要求：
 

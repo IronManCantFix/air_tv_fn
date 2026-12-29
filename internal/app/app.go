@@ -118,6 +118,11 @@ func (p Paths) DependencyPaths() config.DependencyPaths {
 	}
 }
 
+// BinaryPath returns the AIR_TV executable that one-click updates replace.
+func (p Paths) BinaryPath() string {
+	return filepath.Join(p.AppDest, "bin", "airtv")
+}
+
 // ConfigPath returns the JSON configuration file path ($TRIM_PKGETC/config.json).
 func (p Paths) ConfigPath() string {
 	return filepath.Join(p.ConfigDir, "config.json")

@@ -38,6 +38,9 @@ const (
 // to indicate a client validation failure that should map to HTTP 400.
 var ErrInvalidInput = errors.New("invalid input")
 
+// ErrUpdateInProgress is returned when a self update is already being applied.
+var ErrUpdateInProgress = errors.New("update already in progress")
+
 // DeviceStatus describes the current target TV connection status.
 type DeviceStatus struct {
 	IP    string `json:"ip"`
@@ -92,6 +95,7 @@ type Deps struct {
 	Remote             func() remote.Controller
 	UpdateRemoteConfig func(context.Context, RemoteConfigPatch) error
 	Updater            *update.Service
+	ApplySelfUpdate    func(context.Context) (update.SelfUpdateResult, error)
 	LogBuffer          *logging.RingBuffer
 	WHEPProxy          func() http.Handler
 	HLSProxy           func() http.Handler
@@ -233,6 +237,8 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleUpdateDownload(w, req)
 	case strippedEscaped == "/api/v1/logs":
 		s.handleLogs(w, req)
+	case strippedEscaped == "/api/v1/update/apply":
+		s.handleUpdateApply(w, req)
 	case strippedEscaped == "/api/v1/logs/client":
 		s.handleClientLog(w, req)
 	case strippedEscaped == "/stream/whep" || strings.HasPrefix(strippedEscaped, "/stream/whep/"):
@@ -782,6 +788,61 @@ func (s *server) handleUpdateDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = io.Copy(w, rc)
+}
+
+// handleUpdateApply performs a one-click binary update: download, SHA-256 verify,
+// smoke test, atomic swap, then restart into the new binary. Only the Go binary is
+// replaced; a changed companion set is refused so users fall back to a full .fpk.
+// POST /api/v1/update/apply
+func (s *server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if !consumeOptionalEmptyJSON(w, r) {
+		return
+	}
+	if s.deps.ApplySelfUpdate == nil || s.deps.Updater == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "在线更新服务暂不可用")
+		return
+	}
+	if snap := s.deps.Updater.Snapshot(); !snap.SelfUpdate.Capable {
+		reason := snap.SelfUpdate.Reason
+		if reason == "" {
+			reason = "当前安装方式不支持一键更新，请下载 .fpk 覆盖安装"
+		}
+		writeError(w, http.StatusConflict, "update_unsupported", reason)
+		return
+	}
+
+	res, err := s.deps.ApplySelfUpdate(r.Context())
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrUpdateInProgress):
+			writeError(w, http.StatusConflict, "update_busy", "更新正在进行中，请稍候")
+		case errors.Is(err, update.ErrSelfUpdateUnavailable):
+			writeError(w, http.StatusConflict, "update_unsupported", "当前安装方式不支持一键更新，"+"请下载 .fpk 覆盖安装")
+		case errors.Is(err, update.ErrNoSelfUpdateAsset):
+			writeError(w, http.StatusBadGateway, "update_no_asset", "该版本未提供一键更新包，请下载 .fpk 覆盖安装")
+		case errors.Is(err, update.ErrBundleMismatch):
+			writeError(w, http.StatusConflict, "update_bundle_mismatch", "本次更新包含底层组件变更，需要完整 .fpk 安装包")
+		case errors.Is(err, update.ErrChecksumMismatch):
+			writeError(w, http.StatusBadGateway, "update_checksum", "更新包 SHA-256 校验失败，已中止")
+		case errors.Is(err, update.ErrSmokeTestFailed):
+			writeError(w, http.StatusBadGateway, "update_smoke_failed", "新版本程序自检失败，已保留当前版本")
+		case errors.Is(err, update.ErrUntrustedURL):
+			writeError(w, http.StatusBadGateway, "update_untrusted_url", "拒绝非 GitHub 官方下载地址")
+		default:
+			writeError(w, http.StatusInternalServerError, "update_apply_failed", "应用更新失败，请稍后重试")
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"version":    res.Version,
+		"restarting": res.Restarting,
+	})
 }
 
 // handleLogs returns the newest captured log records for the in-app log panel.

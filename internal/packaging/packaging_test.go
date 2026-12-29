@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"syscall"
@@ -161,8 +162,35 @@ func TestPrivilegeConfig(t *testing.T) {
 	if err := json.Unmarshal(data, &doc); err != nil {
 		t.Fatalf("parse config/privilege JSON: %v", err)
 	}
-	if doc.Defaults.RunAs != "package" {
-		t.Errorf("defaults.run-as = %q, want %q", doc.Defaults.RunAs, "package")
+	// root is deliberate and is the only privilege AIR_TV asks for: one-click self
+	// update must replace the running executable in place (docs/adr/0002).
+	if doc.Defaults.RunAs != "root" {
+		t.Errorf("defaults.run-as = %q, want %q (required for in-app binary self update)", doc.Defaults.RunAs, "root")
+	}
+}
+
+// TestPrivilegeRequestsNothingElse keeps the permission surface minimal: the
+// gateway socket, ADB over TCP and HA REST need no USB, video or network caps.
+func TestPrivilegeRequestsNothingElse(t *testing.T) {
+	path := filepath.Join(packageRoot(t), "config", "privilege")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read config/privilege: %v", err)
+	}
+
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatalf("parse config/privilege JSON: %v", err)
+	}
+	if len(raw) != 1 {
+		t.Fatalf("privilege must only declare defaults, got keys %v", reflect.ValueOf(raw).MapKeys())
+	}
+	defaults, ok := raw["defaults"].(map[string]any)
+	if !ok {
+		t.Fatalf("privilege.defaults missing or not an object")
+	}
+	if len(defaults) != 1 {
+		t.Fatalf("privilege.defaults must only set run-as, got %v", defaults)
 	}
 }
 

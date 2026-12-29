@@ -1123,3 +1123,58 @@ func TestClientLogWorksBehindGatewayPrefix(t *testing.T) {
 		t.Fatalf("prefixed GET logs = %d, want 200", rec.Code)
 	}
 }
+
+func TestUpdateApplyEndpointGuards(t *testing.T) {
+	// No updater wired at all.
+	h := New(Deps{})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/update/apply", nil))
+	assertErrorJSON(t, rec, http.StatusMethodNotAllowed, "method_not_allowed")
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/update/apply", nil))
+	assertErrorJSON(t, rec, http.StatusServiceUnavailable, "service_unavailable")
+}
+
+func TestUpdateApplyEndpointReportsUnsupportedInstall(t *testing.T) {
+	// An executable path in a missing directory makes self-update unavailable,
+	// which is how a package-owned (non-root) installation reports itself.
+	svc := update.NewService(update.Options{
+		CurrentVersion: "0.1.11",
+		CacheDir:       t.TempDir(),
+		ExecutablePath: filepath.Join(t.TempDir(), "missing", "airtv"),
+	})
+	called := false
+	h := New(Deps{
+		Updater: svc,
+		ApplySelfUpdate: func(context.Context) (update.SelfUpdateResult, error) {
+			called = true
+			return update.SelfUpdateResult{}, nil
+		},
+	})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/update/apply", nil))
+	assertErrorJSON(t, rec, http.StatusConflict, "update_unsupported")
+	if called {
+		t.Fatal("ApplySelfUpdate must not run when the install cannot self-update")
+	}
+}
+
+func TestUpdateApplyEndpointRejectsUnknownFields(t *testing.T) {
+	svc := update.NewService(update.Options{
+		CurrentVersion: "0.1.11",
+		CacheDir:       t.TempDir(),
+		ExecutablePath: filepath.Join(t.TempDir(), "missing", "airtv"),
+	})
+	h := New(Deps{
+		Updater:         svc,
+		ApplySelfUpdate: func(context.Context) (update.SelfUpdateResult, error) { return update.SelfUpdateResult{}, nil },
+	})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/update/apply", strings.NewReader(`{"url":"https://evil.example/x"}`))
+	req.Header.Set("Content-Type", "application/json")
+	h.ServeHTTP(rec, req)
+	assertErrorJSON(t, rec, http.StatusBadRequest, "invalid_json")
+}

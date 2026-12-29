@@ -100,6 +100,8 @@ const dom = {
   updateProgressPct: document.getElementById("update-progress-pct"),
   updateProgressBar: document.getElementById("update-progress-bar"),
   btnCheckUpdate: document.getElementById("btn-check-update"),
+  btnApplyUpdate: document.getElementById("btn-apply-update"),
+  updateSelfHint: document.getElementById("update-self-hint"),
   btnFetchUpdate: document.getElementById("btn-fetch-update"),
   btnDownloadUpdate: document.getElementById("btn-download-update"),
   linkGithubRelease: document.getElementById("link-github-release"),
@@ -182,6 +184,7 @@ const appState = {
   logsEntries: [],
   logsLocalFallback: [], // browser events that could not reach the server
   logsCopyText: "",
+  updateApplying: false,
   localIceCandidates: [],
 };
 
@@ -1081,6 +1084,7 @@ function renderUpdateSnapshot(snap) {
     return;
   }
   const curVer = snap.currentVersion || appState.status?.version || "--";
+  appState.preUpdateVersion = curVer;
   dom.updateCurrentVersion.textContent = curVer.startsWith("v") ? curVer : `v${curVer}`;
 
   const latest = snap.latest || null;
@@ -1130,9 +1134,25 @@ function renderUpdateSnapshot(snap) {
   }
 
   const inProgress = dl.state === "downloading" || dl.state === "verifying";
-  dom.btnFetchUpdate.hidden = !latest || dl.state === "ready";
+  const self = snap.selfUpdate || {};
+  const canSelfUpdate = Boolean(self.capable);
+
+  // One-click update is preferred; the .fpk path stays available as a fallback and
+  // is the only option when the companion binaries need updating too.
+  dom.btnApplyUpdate.hidden = !hasUpdate || !canSelfUpdate;
+  dom.btnApplyUpdate.disabled = inProgress || appState.updateApplying;
+  dom.btnFetchUpdate.hidden = !latest || !hasUpdate || canSelfUpdate || dl.state === "ready";
   dom.btnFetchUpdate.disabled = inProgress;
   dom.btnDownloadUpdate.hidden = dl.state !== "ready";
+
+  if (hasUpdate && !canSelfUpdate) {
+    dom.updateSelfHint.textContent = self.reason
+      ? `当前无法一键更新：${self.reason}。请下载 .fpk 在飞牛应用中心覆盖安装。`
+      : "当前安装方式无法一键更新，请下载 .fpk 在飞牛应用中心覆盖安装。";
+    dom.updateSelfHint.hidden = false;
+  } else {
+    dom.updateSelfHint.hidden = true;
+  }
   if (dl.state === "ready" && dl.readyFile) {
     dom.btnDownloadUpdate.download = dl.readyFile;
   }
@@ -1220,6 +1240,57 @@ async function handleFetchUpdate() {
     showAlert(dom.updateError, err.message || "启动在线拉取失败");
     dom.btnFetchUpdate.disabled = false;
   }
+}
+
+async function handleApplyUpdate() {
+  hideElement(dom.updateError);
+  hideElement(dom.updateFeedback);
+  dom.btnApplyUpdate.disabled = true;
+  appState.updateApplying = true;
+  dom.btnApplyUpdate.textContent = "正在更新…";
+
+  try {
+    const result = await apiRequest("./api/v1/update/apply", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    const target = result?.version || "新版本";
+    showFeedback(dom.updateFeedback, `已安装 ${target}，服务正在重启，请稍候…`, true);
+    webLog("info", `已应用在线更新：${target}，等待服务重启`);
+    watchUpdateRestart(target);
+  } catch (err) {
+    appState.updateApplying = false;
+    dom.btnApplyUpdate.textContent = "立即更新并重启";
+    dom.btnApplyUpdate.disabled = false;
+    showAlert(dom.updateError, err.message || "应用更新失败");
+    webLog("error", `在线更新失败：${err.message || err.code || "unknown"}`);
+  }
+}
+
+// The process re-execs itself, so the socket drops briefly and then reports the new version.
+function watchUpdateRestart(targetVersion) {
+  stopUpdatePolling();
+  const deadline = Date.now() + 90000;
+  const tick = async () => {
+    try {
+      const status = await apiRequest("./api/v1/status");
+      const running = status?.version || "";
+      if (running && running !== "dev" && running !== appState.preUpdateVersion) {
+        showFeedback(dom.updateFeedback, `已更新到 v${running}，正在刷新页面…`, true);
+        webLog("info", `服务已重启，当前版本 v${running}`);
+        setTimeout(() => window.location.reload(), 1200);
+        return;
+      }
+    } catch {
+      // Expected while the process is starting up.
+    }
+    if (Date.now() > deadline) {
+      showAlert(dom.updateError, "更新后服务未在 90 秒内恢复，请到飞牛应用中心手动重启应用或覆盖安装 .fpk。");
+      return;
+    }
+    setTimeout(tick, 1500);
+  };
+  setTimeout(tick, 2000);
 }
 
 /* ---------------- Screenshots ---------------- */
@@ -1657,6 +1728,7 @@ function bindEvents() {
   });
 
   dom.btnCheckUpdate.addEventListener("click", () => handleCheckUpdate(false));
+  dom.btnApplyUpdate.addEventListener("click", handleApplyUpdate);
   dom.btnFetchUpdate.addEventListener("click", handleFetchUpdate);
 
   dom.btnTakeScreenshot.addEventListener("click", handleTakeScreenshot);

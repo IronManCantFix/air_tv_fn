@@ -33,6 +33,7 @@ const (
 type RunOptions struct {
 	Version         string
 	Commit          string
+	BundleID        string
 	BasePrefix      string
 	SocketPerm      fs.FileMode
 	AllowLoopbackHA bool
@@ -137,6 +138,51 @@ func Run(ctx context.Context, p Paths, opts RunOptions) error {
 	}
 
 	var cfgMu sync.Mutex
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	updaterSvc := update.NewService(update.Options{
+		CurrentVersion: opts.Version,
+		BundleID:       opts.BundleID,
+		CacheDir:       filepath.Join(p.TmpDir, "updates"),
+		ExecutablePath: p.BinaryPath(),
+	})
+
+	// A one-click update swaps the binary on disk first, then asks this process to
+	// restart. The restart is deferred until the HTTP response is written and the
+	// pipeline is torn down, otherwise adb/ffmpeg/MediaMTX would survive the exec
+	// and keep the loopback ports the new image needs.
+	var (
+		execMu      sync.Mutex
+		execPending string
+	)
+	applySelfUpdate := func(reqCtx context.Context) (update.SelfUpdateResult, error) {
+		execMu.Lock()
+		alreadyPending := execPending != ""
+		execMu.Unlock()
+		if alreadyPending {
+			return update.SelfUpdateResult{}, api.ErrUpdateInProgress
+		}
+
+		res, applyErr := updaterSvc.ApplyBinary(reqCtx)
+		if applyErr != nil {
+			return update.SelfUpdateResult{}, applyErr
+		}
+		log.Info("self update prepared", "version", res.Version, "path", res.ExePath)
+
+		execMu.Lock()
+		execPending = res.ExePath
+		execMu.Unlock()
+
+		go func() {
+			// Let the handler flush its JSON before the socket shuts down.
+			time.Sleep(600 * time.Millisecond)
+			log.Info("stopping pipeline before self restart")
+			cancelRun()
+		}()
+		return res, nil
+	}
 
 	handler := api.New(api.Deps{
 		BasePrefix: opts.BasePrefix,
@@ -275,20 +321,15 @@ func Run(ctx context.Context, p Paths, opts RunOptions) error {
 		TestDevice: func(reqCtx context.Context, ip string, port int) (adb.State, error) {
 			return backend.TestDevice(reqCtx, ip, port)
 		},
-		Screenshots: screenshots,
-		Remote:      getRemote,
-		Updater: update.NewService(update.Options{
-			CurrentVersion: opts.Version,
-			CacheDir:       filepath.Join(p.TmpDir, "updates"),
-		}),
-		LogBuffer:  logBuffer,
-		WHEPProxy:  backend.WHEPProxy,
-		HLSProxy:   backend.HLSProxy,
-		WebHandler: web.Handler(),
+		Screenshots:     screenshots,
+		Remote:          getRemote,
+		Updater:         updaterSvc,
+		ApplySelfUpdate: applySelfUpdate,
+		LogBuffer:       logBuffer,
+		WHEPProxy:       backend.WHEPProxy,
+		HLSProxy:        backend.HLSProxy,
+		WebHandler:      web.Handler(),
 	})
-
-	runCtx, cancelRun := context.WithCancel(ctx)
-	defer cancelRun()
 
 	orchDone := make(chan error, 1)
 	go func() {
@@ -304,6 +345,15 @@ func Run(ctx context.Context, p Paths, opts RunOptions) error {
 	defer cancelClose()
 	if err := backend.Close(closeCtx); err != nil {
 		log.Warn("backend close returned error", "error", err)
+	}
+
+	execMu.Lock()
+	nextBinary := execPending
+	execMu.Unlock()
+	if nextBinary != "" {
+		log.Info("handing over to updated binary", "path", nextBinary)
+		logCloser.Close()
+		return execSelf(nextBinary, log)
 	}
 
 	log.Info("stopped AIR_TV")

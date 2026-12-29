@@ -508,12 +508,15 @@
 
             <div class="form-actions">
               <button type="button" id="btn-check-update" class="btn btn-secondary">检查更新</button>
-              <button type="button" id="btn-fetch-update" class="btn btn-primary" hidden>NAS 在线拉取并校验</button>
+              <button type="button" id="btn-apply-update" class="btn btn-primary" hidden>立即更新并重启</button>
+              <button type="button" id="btn-fetch-update" class="btn btn-secondary" hidden>仅拉取 .fpk 校验</button>
               <a id="btn-download-update" class="btn btn-primary" href="./api/v1/update/download" download hidden>下载 .fpk 到本地</a>
               <a id="link-github-release" class="btn btn-ghost" target="_blank" rel="noopener noreferrer" hidden>GitHub 发布页</a>
             </div>
 
-            <p class="ha-note">更新流程：NAS 后端从官方 GitHub Releases 拉取最新 .fpk 并强制校验 SHA-256，校验通过后下载到本机，在飞牛应用中心「手动安装」直接覆盖升级（不会丢失配置与截图，也不会中断当前采集）。</p>
+            <p id="update-self-hint" class="field-hint" hidden></p>
+
+            <p class="ha-note">「立即更新并重启」由 NAS 后端下载官方 GitHub Releases 的轻量程序包，强制校验 SHA-256、自检通过后原子替换并原地重启（配置、截图、采集管线设置全部保留，约 10 秒恢复）。若本次更新包含底层组件（ffmpeg / MediaMTX 等）变更，会自动提示改用完整 .fpk 覆盖安装。</p>
 
             <div id="update-feedback" class="form-feedback" aria-live="polite" hidden></div>
             <div id="update-error" class="form-alert" role="alert" hidden></div>

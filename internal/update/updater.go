@@ -69,8 +69,16 @@ type ReleaseInfo struct {
 	Notes          string    `json:"notes"`
 	CheckedAt      time.Time `json:"checkedAt"`
 
+	// SelfUpdate is true when the release also ships the binary-only package used
+	// by one-click in-app updates (airtv-linux-amd64.tar.gz + SHA256SUMS.txt).
+	SelfUpdate    bool   `json:"selfUpdate"`
+	SelfAssetSize int64  `json:"selfAssetSize,omitempty"`
+	SelfSHA256    string `json:"selfSha256,omitempty"`
+
 	downloadURL string
 	shaURL      string
+	selfTarURL  string
+	selfSumsURL string
 }
 
 // Progress reports the state of downloading and verifying the latest .fpk on the NAS.
@@ -87,10 +95,11 @@ type Progress struct {
 
 // Snapshot is the complete JSON payload returned by /api/v1/update endpoints.
 type Snapshot struct {
-	CurrentVersion string       `json:"currentVersion"`
-	Repo           string       `json:"repo"`
-	Latest         *ReleaseInfo `json:"latest,omitempty"`
-	Download       Progress     `json:"download"`
+	CurrentVersion string           `json:"currentVersion"`
+	Repo           string           `json:"repo"`
+	Latest         *ReleaseInfo     `json:"latest,omitempty"`
+	Download       Progress         `json:"download"`
+	SelfUpdate     SelfUpdateStatus `json:"selfUpdate"`
 }
 
 // Options configures the GitHub update service.
@@ -101,6 +110,11 @@ type Options struct {
 	APIBaseURL     string
 	Client         *http.Client
 	AllowAnyHost   bool // For unit tests using httptest.Server only.
+	// ExecutablePath is the binary one-click updates replace (defaults to os.Executable).
+	ExecutablePath string
+	// BundleID identifies the companion binary set (adb/ffmpeg/mediamtx/scrcpy) this
+	// build expects; a binary-only update is refused when it differs.
+	BundleID string
 }
 
 // Service checks GitHub Releases for newer AIR_TV packages, fetches and SHA-256
@@ -114,10 +128,14 @@ type Service struct {
 	apiClient      *http.Client
 	downloadClient *http.Client
 
-	mu        sync.RWMutex
-	latest    *ReleaseInfo
-	progress  Progress
-	readyPath string
+	exePath  string
+	bundleID string
+
+	mu         sync.RWMutex
+	latest     *ReleaseInfo
+	progress   Progress
+	readyPath  string
+	selfUpdate SelfUpdateStatus
 }
 
 // NewService constructs a GitHub release updater service.
@@ -135,16 +153,30 @@ func NewService(opts Options) *Service {
 		curVer = "dev"
 	}
 
+	exePath := strings.TrimSpace(opts.ExecutablePath)
+	if exePath == "" {
+		if exe, exeErr := os.Executable(); exeErr == nil {
+			if resolved, resolveErr := filepath.EvalSymlinks(exe); resolveErr == nil {
+				exePath = resolved
+			} else {
+				exePath = exe
+			}
+		}
+	}
+
 	s := &Service{
 		repo:           repo,
 		currentVersion: curVer,
 		cacheDir:       strings.TrimSpace(opts.CacheDir),
 		apiBaseURL:     apiBase,
 		allowAnyHost:   opts.AllowAnyHost,
+		exePath:        exePath,
+		bundleID:       strings.TrimSpace(opts.BundleID),
 		progress: Progress{
 			State: "idle",
 		},
 	}
+	s.selfUpdate.Capable, s.selfUpdate.Reason = selfUpdateCapability(exePath)
 
 	s.apiClient = s.buildClient(opts.Client, defaultCheckTimeout)
 	s.downloadClient = s.buildClient(opts.Client, defaultDownloadTimeout)
@@ -204,6 +236,7 @@ func (s *Service) Snapshot() Snapshot {
 		Repo:           s.repo,
 		Latest:         latestCopy,
 		Download:       s.progress,
+		SelfUpdate:     s.selfUpdate,
 	}
 }
 
@@ -610,9 +643,23 @@ func selectBestRelease(releases []ghRelease, currentVersion string, allowAnyHost
 			continue
 		}
 		shaMap := make(map[string]string, len(rel.Assets))
+		var selfTarURL, selfSumsURL string
+		var selfSize int64
 		for _, a := range rel.Assets {
 			if strings.HasSuffix(a.Name, ".sha256") {
 				shaMap[strings.TrimSuffix(a.Name, ".sha256")] = a.BrowserDownloadURL
+			}
+			switch a.Name {
+			case SelfUpdateAssetName:
+				selfTarURL = a.BrowserDownloadURL
+				selfSize = a.Size
+			case SelfUpdateSumsName:
+				selfSumsURL = a.BrowserDownloadURL
+			}
+		}
+		if !allowAnyHost && (selfTarURL != "" || selfSumsURL != "") {
+			if validateGitHubHTTPSURL(selfTarURL) != nil || validateGitHubHTTPSURL(selfSumsURL) != nil {
+				selfTarURL, selfSumsURL = "", ""
 			}
 		}
 
@@ -646,8 +693,12 @@ func selectBestRelease(releases []ghRelease, currentVersion string, allowAnyHost
 				AssetSize:      a.Size,
 				SHA256:         digest,
 				Notes:          notes,
+				SelfUpdate:     selfTarURL != "" && selfSumsURL != "",
+				SelfAssetSize:  selfSize,
 				downloadURL:    a.BrowserDownloadURL,
 				shaURL:         shaMap[a.Name],
+				selfTarURL:     selfTarURL,
+				selfSumsURL:    selfSumsURL,
 			}
 			if cand.ReleaseName == "" {
 				cand.ReleaseName = rel.TagName
