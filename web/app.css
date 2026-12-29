@@ -489,9 +489,34 @@ a:focus-visible {
 .player-bar-left {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
   flex: 1;
+  /* No wrapping: a second row made the bar jump from 49px to ~117px on phones,
+     which stole picture height. Narrow screens hide the button labels instead. */
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+/* Connect / disconnect sit next to the stream badge: they describe the pipeline, not
+   the player, so this is where a user looks when the picture is missing. */
+.btn-device {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.btn-device[data-primary="true"] {
+  background: var(--accent-soft);
+  border-color: rgba(59, 130, 246, 0.5);
+  color: #bfdbfe;
+}
+
+.btn-device[data-primary="true"]:hover:not(:disabled) {
+  background: rgba(59, 130, 246, 0.28);
+  border-color: rgba(96, 165, 250, 0.7);
+  color: #ffffff;
 }
 
 .player-bar-right {
@@ -1619,8 +1644,40 @@ body.theater-mode.remote-drawer-open .remote-dock {
     gap: 8px;
   }
 
+  .stream-mode-badge {
+    min-width: 0;
+    flex-shrink: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .player-bar-right {
     gap: 6px;
+  }
+
+  /* Narrow screens: keep the bar one row. The device buttons become icon-only and the
+     player controls drop their labels too, so both groups fit without wrapping. */
+  .btn-device {
+    height: 30px;
+    padding: 0 8px;
+  }
+
+  .btn-device svg {
+    width: 15px;
+    height: 15px;
+  }
+
+  .btn-device span {
+    display: none;
+  }
+
+  .player-bar-right .btn-subtle span {
+    display: none;
+  }
+
+  .player-bar-right .btn-subtle {
+    padding: 0 8px;
   }
 
   .btn-subtle {

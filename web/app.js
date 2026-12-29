@@ -62,6 +62,10 @@ const dom = {
   videoAlert: document.getElementById("video-alert"),
 
   btnRefreshPlayer: document.getElementById("btn-refresh-player"),
+  btnDeviceConnect: document.getElementById("btn-device-connect"),
+  btnDeviceDisconnect: document.getElementById("btn-device-disconnect"),
+  btnDeviceConnectText: document.getElementById("btn-device-connect-text"),
+  btnDeviceDisconnectText: document.getElementById("btn-device-disconnect-text"),
   btnTakeScreenshot: document.getElementById("btn-take-screenshot"),
   btnOpenScreenshots: document.getElementById("btn-open-screenshots"),
   btnTheater: document.getElementById("btn-theater"),
@@ -193,6 +197,7 @@ const appState = {
   logsLocalFallback: [], // browser events that could not reach the server
   logsCopyText: "",
   updateApplying: false,
+  deviceActionInFlight: false,
   localIceCandidates: [],
 };
 
@@ -736,6 +741,8 @@ function renderStatus(status) {
   dom.statusCapture.textContent = formatCapture(status?.capture);
   dom.statusVersion.textContent = status?.version ? `v${status.version}` : "v--";
 
+  renderDeviceControls(status);
+
   const action = playerActionFor(phase, status?.stream?.ready, appState.playerState);
   if (action === "connect") {
     connectPlayer();
@@ -851,6 +858,86 @@ async function sendRemoteAction(actionId, label, btn) {
     dom.remoteError.hidden = false;
   } finally {
     setRemoteBusy(false, null);
+  }
+}
+
+/* ---------------- Device Connect / Disconnect ---------------- */
+
+const CONNECT_PHASES = new Set(["backoff", "offline", "error", "screen_off", "stopped"]);
+
+// The two buttons answer the two things a user actually wants:
+//   连接电视 = try now (cut the reconnect delay short),
+//   断开     = stop retrying and stay disconnected until asked again.
+function renderDeviceControls(status) {
+  const ip = status?.device?.ip || "";
+  const phase = !ip ? "unconfigured" : (status?.capture?.phase || "stopped");
+  const desired = status?.desired || "";
+  const disconnected = desired === "stopped" || phase === "stopped";
+  const busy = appState.deviceActionInFlight;
+
+  if (!ip) {
+    dom.btnDeviceConnect.hidden = true;
+    dom.btnDeviceDisconnect.hidden = true;
+    return;
+  }
+  dom.btnDeviceConnect.hidden = false;
+  dom.btnDeviceDisconnect.hidden = false;
+
+  // When disconnected the primary action is connecting; otherwise it is a retry.
+  dom.btnDeviceConnectText.textContent = disconnected ? "连接电视" : (CONNECT_PHASES.has(phase) ? "重新连接" : "连接电视");
+  dom.btnDeviceConnect.disabled = busy;
+  dom.btnDeviceConnect.dataset.primary = disconnected || CONNECT_PHASES.has(phase) ? "true" : "false";
+
+  // Nothing to disconnect while already stopped.
+  dom.btnDeviceDisconnect.disabled = busy || disconnected;
+  dom.btnDeviceDisconnectText.textContent = disconnected ? "已断开" : "断开";
+  dom.btnDeviceDisconnect.setAttribute(
+    "aria-label",
+    disconnected ? "已断开，正在等待重新连接" : "断开电视并停止自动重试"
+  );
+}
+
+async function handleDeviceConnect() {
+  hideElement(dom.videoAlert);
+  hideElement(dom.videoFeedback);
+  appState.deviceActionInFlight = true;
+  renderDeviceControls(appState.status);
+
+  try {
+    await apiRequest("./api/v1/device/connect", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    showFeedback(dom.videoFeedback, "正在重新连接电视…");
+    webLog("info", "手动触发重新连接电视");
+    await pollStatus();
+  } catch (err) {
+    showAlert(dom.videoAlert, err.message || "重新连接电视失败");
+  } finally {
+    appState.deviceActionInFlight = false;
+    renderDeviceControls(appState.status);
+  }
+}
+
+async function handleDeviceDisconnect() {
+  hideElement(dom.videoAlert);
+  hideElement(dom.videoFeedback);
+  appState.deviceActionInFlight = true;
+  renderDeviceControls(appState.status);
+
+  try {
+    await apiRequest("./api/v1/device/disconnect", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    showFeedback(dom.videoFeedback, "已断开电视，不再自动重试。需要时点「连接电视」。");
+    webLog("info", "手动断开电视并停止自动重试");
+    await pollStatus();
+  } catch (err) {
+    showAlert(dom.videoAlert, err.message || "断开电视失败");
+  } finally {
+    appState.deviceActionInFlight = false;
+    renderDeviceControls(appState.status);
   }
 }
 
@@ -1740,6 +1827,8 @@ async function pollLogsForErrors() {
 /* ---------------- Event Binding & Init ---------------- */
 
 function bindEvents() {
+  dom.btnDeviceConnect.addEventListener("click", handleDeviceConnect);
+  dom.btnDeviceDisconnect.addEventListener("click", handleDeviceDisconnect);
   dom.btnRefreshPlayer.addEventListener("click", () => connectPlayer(true));
   dom.btnOverlayRetry.addEventListener("click", () => connectPlayer(true));
   for (const evt of ["loadeddata", "playing", "resize", "timeupdate"]) {

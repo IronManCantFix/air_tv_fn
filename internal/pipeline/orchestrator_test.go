@@ -805,3 +805,152 @@ func TestEngineUnconfiguredIPDoesNotErrorLoop(t *testing.T) {
 		t.Fatalf("Phase = %q, want %q", st.Phase, PhaseStreaming)
 	}
 }
+
+func TestEngineConnectRetriesImmediatelyDuringBackoff(t *testing.T) {
+	var failFirst atomic.Bool
+	failFirst.Store(true)
+
+	b := newHealthyBackend()
+	b.captureFn = func(ctx context.Context, cfg config.Config) (io.ReadCloser, []byte, error) {
+		if failFirst.Swap(false) {
+			return nil, nil, errors.New("TV still off")
+		}
+		return io.NopCloser(bytes.NewReader(nil)), []byte{0x00, 0x00, 0x00, 0x01, 0x67}, nil
+	}
+
+	store := newTestStore(t)
+	o := NewOrchestrator(b, store, testConfig("192.168.1.20"), Options{
+		WatchdogTimeout: 2 * time.Second,
+		// Long backoff: the user has just switched the TV on and expects the picture
+		// back immediately rather than waiting out the delay.
+		BackoffFunc: func(int) time.Duration { return 30 * time.Second },
+	})
+	ctx, _ := startOrchestrator(t, o)
+
+	waitForCondition(t, 1*time.Second, "entering long backoff", func() bool {
+		return o.Snapshot().Phase == PhaseBackoff
+	})
+
+	start := time.Now()
+	if err := o.Connect(ctx); err != nil {
+		t.Fatalf("Connect failed: %v", err)
+	}
+
+	waitForCondition(t, 2*time.Second, "streaming right after Connect", func() bool {
+		return o.Snapshot().Phase == PhaseStreaming
+	})
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Connect took %v, did not cut the backoff short", elapsed)
+	}
+}
+
+func TestEngineConnectDoesNotDisturbHealthyStream(t *testing.T) {
+	b := newHealthyBackend()
+	store := newTestStore(t)
+	o := NewOrchestrator(b, store, testConfig("192.168.1.20"), Options{
+		WatchdogTimeout: 2 * time.Second,
+	})
+	ctx, _ := startOrchestrator(t, o)
+
+	waitForCondition(t, 2*time.Second, "streaming", func() bool {
+		return o.Snapshot().Phase == PhaseStreaming
+	})
+	_, capturesBefore, streamsBefore, _, _ := b.getCounts()
+
+	// Pressing "connect" while already streaming must be a no-op, not a restart.
+	if err := o.Connect(ctx); err != nil {
+		t.Fatalf("Connect failed: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	_, capturesAfter, streamsAfter, _, _ := b.getCounts()
+	if capturesAfter != capturesBefore || streamsAfter != streamsBefore {
+		t.Fatalf("Connect restarted a healthy stream: captures %d->%d streams %d->%d",
+			capturesBefore, capturesAfter, streamsBefore, streamsAfter)
+	}
+	if phase := o.Snapshot().Phase; phase != PhaseStreaming {
+		t.Fatalf("phase = %q after Connect on a healthy stream, want streaming", phase)
+	}
+}
+
+func TestEngineConnectResumesAfterScreenOffWait(t *testing.T) {
+	b := newHealthyBackend()
+	var screenOn atomic.Bool
+	screenOn.Store(true)
+	b.screenOnFn = func(ctx context.Context, cfg config.Config) (bool, error) {
+		return screenOn.Load(), nil
+	}
+
+	store := newTestStore(t)
+	o := NewOrchestrator(b, store, testConfig("192.168.1.20"), Options{
+		WatchdogTimeout:       150 * time.Millisecond,
+		ScreenOffPollInterval: 30 * time.Second,
+	})
+	ctx, _ := startOrchestrator(t, o)
+
+	waitForCondition(t, 2*time.Second, "streaming", func() bool {
+		return o.Snapshot().Phase == PhaseStreaming
+	})
+
+	// TV goes to sleep: the pipeline parks in screen_off and polls slowly.
+	screenOn.Store(false)
+	waitForCondition(t, 2*time.Second, "screen_off phase", func() bool {
+		return o.Snapshot().Phase == PhaseScreenOff
+	})
+
+	// The user wakes the TV and presses "connect": no need to wait for the slow poll.
+	screenOn.Store(true)
+	start := time.Now()
+	if err := o.Connect(ctx); err != nil {
+		t.Fatalf("Connect failed: %v", err)
+	}
+
+	waitForCondition(t, 2*time.Second, "streaming after Connect from screen_off", func() bool {
+		return o.Snapshot().Phase == PhaseStreaming
+	})
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Connect from screen_off took %v, did not skip the poll interval", elapsed)
+	}
+}
+
+func TestEngineConnectResumesAfterDisconnect(t *testing.T) {
+	b := newHealthyBackend()
+	store := newTestStore(t)
+	o := NewOrchestrator(b, store, testConfig("192.168.1.20"), Options{
+		WatchdogTimeout: 2 * time.Second,
+	})
+	ctx, _ := startOrchestrator(t, o)
+
+	waitForCondition(t, 2*time.Second, "streaming", func() bool {
+		return o.Snapshot().Phase == PhaseStreaming
+	})
+
+	// User presses "断开": desired becomes stopped and retries stop.
+	if err := o.Request(ctx, state.DesiredStopped); err != nil {
+		t.Fatalf("disconnect failed: %v", err)
+	}
+	waitForCondition(t, 2*time.Second, "stopped after disconnect", func() bool {
+		return o.Snapshot().Phase == PhaseStopped
+	})
+
+	// No auto-retry while disconnected, even after several backoff intervals.
+	time.Sleep(300 * time.Millisecond)
+	if phase := o.Snapshot().Phase; phase != PhaseStopped {
+		t.Fatalf("phase = %q while disconnected, want stopped", phase)
+	}
+
+	// Pressing "连接电视" resumes from stopped.
+	if err := o.Connect(ctx); err != nil {
+		t.Fatalf("Connect from stopped failed: %v", err)
+	}
+	waitForCondition(t, 2*time.Second, "streaming after Connect from stopped", func() bool {
+		return o.Snapshot().Phase == PhaseStreaming
+	})
+	persisted, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted != state.DesiredRunning {
+		t.Fatalf("persisted desired = %q, want running after Connect", persisted)
+	}
+}

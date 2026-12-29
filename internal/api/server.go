@@ -80,6 +80,9 @@ type StatusResponse struct {
 	Version   string        `json:"version"`
 	WebRTCURL string        `json:"webrtcUrl"`
 	HLSURL    string        `json:"hlsUrl"`
+	// Desired is the persisted user intent: "running" keeps retrying, "stopped" means
+	// the user disconnected and the pipeline must stay down until they reconnect.
+	Desired string `json:"desired"`
 }
 
 // RemoteConfigPatch carries Home Assistant remote configuration updates.
@@ -223,7 +226,8 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strippedEscaped == "/api/v1/service/restart":
 		s.handleControl(w, req, "restart")
 	case strippedEscaped == "/api/v1/device/connect":
-		s.handleControl(w, req, "start")
+		// An explicit reconnect: retries immediately instead of waiting out the backoff.
+		s.handleControl(w, req, "connect")
 	case strippedEscaped == "/api/v1/device/disconnect":
 		s.handleControl(w, req, "stop")
 	case strippedEscaped == "/api/v1/device/test":

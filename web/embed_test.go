@@ -294,3 +294,40 @@ func ruleBody(css, selector string) string {
 	}
 	return css[start : start+end]
 }
+
+func TestDeviceConnectControlsPresent(t *testing.T) {
+	h := Handler()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /: status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		`id="btn-device-connect"`,
+		`id="btn-device-disconnect"`,
+		`id="btn-device-connect-text"`,
+		`id="btn-device-disconnect-text"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("index.html missing %s", want)
+		}
+	}
+
+	js, err := assets.ReadFile("app.js")
+	if err != nil {
+		t.Fatalf("read app.js: %v", err)
+	}
+	src := string(js)
+	// The two actions must hit the dedicated endpoints: connect retries immediately,
+	// disconnect stops retrying.
+	for _, want := range []string{
+		"./api/v1/device/connect",
+		"./api/v1/device/disconnect",
+		"renderDeviceControls",
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("app.js missing %q", want)
+		}
+	}
+}

@@ -483,8 +483,9 @@ func TestDeviceAliases(t *testing.T) {
 		t.Fatalf("POST /api/v1/device/disconnect = %d, want 200", rec.Code)
 	}
 
-	if len(actions) != 2 || actions[0] != "start" || actions[1] != "stop" {
-		t.Fatalf("alias actions = %v, want [start stop]", actions)
+	// connect is its own action now: an explicit retry that cuts the backoff short.
+	if len(actions) != 2 || actions[0] != "connect" || actions[1] != "stop" {
+		t.Fatalf("alias actions = %v, want [connect stop]", actions)
 	}
 }
 

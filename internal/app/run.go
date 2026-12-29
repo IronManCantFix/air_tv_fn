@@ -215,6 +215,7 @@ func Run(ctx context.Context, p Paths, opts RunOptions) error {
 				Version:   opts.Version,
 				WebRTCURL: "./stream/whep",
 				HLSURL:    "./stream/hls/index.m3u8",
+				Desired:   string(snap.Desired),
 			}
 		},
 		GetConfig: func(context.Context) (config.Config, error) {
@@ -313,6 +314,8 @@ func Run(ctx context.Context, p Paths, opts RunOptions) error {
 			switch action {
 			case "start":
 				return orch.Request(reqCtx, state.DesiredRunning)
+			case "connect":
+				return orch.Connect(reqCtx)
 			case "stop":
 				return orch.Request(reqCtx, state.DesiredStopped)
 			case "restart":

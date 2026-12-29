@@ -209,6 +209,45 @@ func (o *Orchestrator) Snapshot() Status {
 	return o.status
 }
 
+// Connect asks for an immediate reconnection attempt, used by the UI's "连接电视"
+// button. Unlike Request(DesiredRunning), which is idempotent so that duplicate
+// requests never disturb a healthy stream, Connect is an explicit retry:
+//   - while streaming or starting, it is a no-op (the stream is already being built);
+//   - during backoff or a screen-off wait it cancels the remaining delay and retries now.
+//
+// That matters because the backoff can be up to 30s, and the user has usually just
+// switched the TV on with the remote and expects the picture to come back at once.
+func (o *Orchestrator) Connect(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	o.mu.RLock()
+	phase := o.status.Phase
+	o.mu.RUnlock()
+
+	switch phase {
+	case PhaseStreaming, PhaseStarting, PhaseConnecting, PhaseAwaitingAuthorization:
+		// Already on it, or waiting for the user to accept the TV prompt: a retry here
+		// would only interrupt a healthy pipeline or reset the pending authorization.
+		return nil
+	}
+
+	if err := o.Request(ctx, state.DesiredRunning); err != nil {
+		return err
+	}
+
+	// Force the pending wait (backoff or screen-off polling) to end immediately.
+	o.mu.Lock()
+	o.restartPending = true
+	o.attempt = 0
+	o.status.Attempt = 0
+	o.mu.Unlock()
+	o.cancelActiveAttempt()
+	o.signalWakeup()
+	return nil
+}
+
 func (o *Orchestrator) signalWakeup() {
 	select {
 	case o.wakeupCh <- struct{}{}:
