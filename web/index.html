@@ -59,12 +59,13 @@
           <span class="btn-text">遥控器</span>
         </button>
 
-        <button type="button" id="btn-open-settings" class="btn btn-primary" aria-label="打开设置">
+        <button type="button" id="btn-open-settings" class="btn btn-primary btn-settings" aria-label="打开设置">
           <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="3"></circle>
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
           </svg>
           <span class="btn-text">设置</span>
+          <span id="settings-update-dot" class="update-dot" aria-label="发现新版本" hidden></span>
         </button>
       </div>
     </header>
@@ -357,6 +358,10 @@
         <button type="button" id="tab-ha" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-ha">
           Home Assistant 遥控
         </button>
+        <button type="button" id="tab-update" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-update">
+          在线更新
+          <span id="tab-update-badge" class="tab-badge" hidden>NEW</span>
+        </button>
       </div>
 
       <div class="modal-body">
@@ -447,6 +452,61 @@
             <div id="ha-feedback" class="form-feedback" aria-live="polite" hidden></div>
             <div id="ha-error" class="form-alert" role="alert" hidden></div>
           </form>
+        </div>
+
+        <!-- Tab 3: GitHub Online Update -->
+        <div id="panel-update" class="tab-panel" role="tabpanel" aria-labelledby="tab-update" hidden>
+          <div class="update-panel">
+            <div class="update-version-grid">
+              <div class="update-metric">
+                <span class="update-metric-label">当前版本</span>
+                <strong id="update-current-version" class="update-metric-val">v--</strong>
+              </div>
+              <div class="update-metric">
+                <span class="update-metric-label">GitHub 最新版本</span>
+                <div class="update-latest-row">
+                  <strong id="update-latest-version" class="update-metric-val">未检查</strong>
+                  <span id="update-state-tag" class="update-state-tag" hidden></span>
+                </div>
+              </div>
+            </div>
+
+            <div id="update-meta-box" class="update-meta-box" hidden>
+              <div class="update-meta-row">
+                <span class="field-hint">安装包</span>
+                <span id="update-asset-name" class="update-meta-val">--</span>
+              </div>
+              <div class="update-meta-row">
+                <span class="field-hint">体积 / 发布时间</span>
+                <span id="update-asset-meta" class="update-meta-val">--</span>
+              </div>
+              <div class="update-meta-row">
+                <span class="field-hint">SHA-256</span>
+                <code id="update-asset-sha" class="update-sha-code">--</code>
+              </div>
+              <pre id="update-notes" class="update-notes" hidden></pre>
+            </div>
+
+            <div id="update-progress-box" class="update-progress-box" hidden>
+              <div class="update-progress-head">
+                <span id="update-progress-label">正在从 GitHub 拉取安装包...</span>
+                <span id="update-progress-pct">0%</span>
+              </div>
+              <progress id="update-progress-bar" class="update-progress-bar" max="100" value="0"></progress>
+            </div>
+
+            <div class="form-actions">
+              <button type="button" id="btn-check-update" class="btn btn-secondary">检查更新</button>
+              <button type="button" id="btn-fetch-update" class="btn btn-primary" hidden>NAS 在线拉取并校验</button>
+              <a id="btn-download-update" class="btn btn-primary" href="./api/v1/update/download" download hidden>下载 .fpk 到本地</a>
+              <a id="link-github-release" class="btn btn-ghost" target="_blank" rel="noopener noreferrer" hidden>GitHub 发布页</a>
+            </div>
+
+            <p class="ha-note">更新流程：NAS 后端从官方 GitHub Releases 拉取最新 .fpk 并强制校验 SHA-256，校验通过后下载到本机，在飞牛应用中心「手动安装」直接覆盖升级（不会丢失配置与截图，也不会中断当前采集）。</p>
+
+            <div id="update-feedback" class="form-feedback" aria-live="polite" hidden></div>
+            <div id="update-error" class="form-alert" role="alert" hidden></div>
+          </div>
         </div>
       </div>
     </section>

@@ -58,6 +58,7 @@ const dom = {
   btnFullscreen: document.getElementById("btn-fullscreen"),
   btnRemoteDrawer: document.getElementById("btn-remote-drawer"),
   btnOpenSettings: document.getElementById("btn-open-settings"),
+  settingsUpdateDot: document.getElementById("settings-update-dot"),
   btnStageRemote: document.getElementById("btn-stage-remote"),
   btnStageExit: document.getElementById("btn-stage-exit"),
 
@@ -77,8 +78,30 @@ const dom = {
   btnCloseSettings: document.getElementById("btn-close-settings"),
   tabCapture: document.getElementById("tab-capture"),
   tabHA: document.getElementById("tab-ha"),
+  tabUpdate: document.getElementById("tab-update"),
+  tabUpdateBadge: document.getElementById("tab-update-badge"),
   panelCapture: document.getElementById("panel-capture"),
   panelHA: document.getElementById("panel-ha"),
+  panelUpdate: document.getElementById("panel-update"),
+
+  updateCurrentVersion: document.getElementById("update-current-version"),
+  updateLatestVersion: document.getElementById("update-latest-version"),
+  updateStateTag: document.getElementById("update-state-tag"),
+  updateMetaBox: document.getElementById("update-meta-box"),
+  updateAssetName: document.getElementById("update-asset-name"),
+  updateAssetMeta: document.getElementById("update-asset-meta"),
+  updateAssetSha: document.getElementById("update-asset-sha"),
+  updateNotes: document.getElementById("update-notes"),
+  updateProgressBox: document.getElementById("update-progress-box"),
+  updateProgressLabel: document.getElementById("update-progress-label"),
+  updateProgressPct: document.getElementById("update-progress-pct"),
+  updateProgressBar: document.getElementById("update-progress-bar"),
+  btnCheckUpdate: document.getElementById("btn-check-update"),
+  btnFetchUpdate: document.getElementById("btn-fetch-update"),
+  btnDownloadUpdate: document.getElementById("btn-download-update"),
+  linkGithubRelease: document.getElementById("link-github-release"),
+  updateFeedback: document.getElementById("update-feedback"),
+  updateError: document.getElementById("update-error"),
 
   captureForm: document.getElementById("capture-settings-form"),
   inputTvIp: document.getElementById("input-tv-ip"),
@@ -120,6 +143,7 @@ const appState = {
   remoteSending: false,
   pollInFlight: false,
   statusTimer: null,
+  updatePollTimer: null,
   feedbackTimers: new WeakMap(),
 
   playerState: "idle", // idle | connecting | webrtc | hls | error
@@ -647,14 +671,21 @@ async function sendRemoteAction(actionId, label, btn) {
 /* ---------------- Settings Modal & Tabs ---------------- */
 
 function switchSettingsTab(tab) {
+  const isCapture = tab === "capture";
   const isHA = tab === "ha";
-  dom.tabCapture.classList.toggle("is-active", !isHA);
-  dom.tabCapture.setAttribute("aria-selected", isHA ? "false" : "true");
-  dom.panelCapture.hidden = isHA;
+  const isUpdate = tab === "update";
+
+  dom.tabCapture.classList.toggle("is-active", isCapture);
+  dom.tabCapture.setAttribute("aria-selected", isCapture ? "true" : "false");
+  dom.panelCapture.hidden = !isCapture;
 
   dom.tabHA.classList.toggle("is-active", isHA);
   dom.tabHA.setAttribute("aria-selected", isHA ? "true" : "false");
   dom.panelHA.hidden = !isHA;
+
+  dom.tabUpdate.classList.toggle("is-active", isUpdate);
+  dom.tabUpdate.setAttribute("aria-selected", isUpdate ? "true" : "false");
+  dom.panelUpdate.hidden = !isUpdate;
 }
 
 function openSettingsModal(tab = "capture") {
@@ -667,6 +698,8 @@ function openSettingsModal(tab = "capture") {
   dom.settingsModal.hidden = false;
   if (tab === "ha") {
     dom.inputHaUrl.focus();
+  } else if (tab === "update") {
+    loadUpdateStatus();
   } else {
     dom.inputTvIp.focus();
   }
@@ -886,6 +919,161 @@ async function handleTestHA() {
   }
 }
 
+/* ---------------- Online Update (GitHub Releases) ---------------- */
+
+function stopUpdatePolling() {
+  if (appState.updatePollTimer) {
+    clearInterval(appState.updatePollTimer);
+    appState.updatePollTimer = null;
+  }
+}
+
+function renderUpdateSnapshot(snap) {
+  if (!snap || typeof snap !== "object") {
+    return;
+  }
+  const curVer = snap.currentVersion || appState.status?.version || "--";
+  dom.updateCurrentVersion.textContent = curVer.startsWith("v") ? curVer : `v${curVer}`;
+
+  const latest = snap.latest || null;
+  const dl = snap.download || { state: "idle" };
+  const hasUpdate = Boolean(latest && latest.hasUpdate);
+
+  dom.settingsUpdateDot.hidden = !hasUpdate;
+  dom.tabUpdateBadge.hidden = !hasUpdate;
+
+  if (latest) {
+    dom.updateLatestVersion.textContent = `v${latest.latestVersion}`;
+    dom.updateStateTag.hidden = false;
+    if (hasUpdate) {
+      dom.updateStateTag.dataset.tone = "ok";
+      dom.updateStateTag.textContent = latest.prerelease ? "有新预览版" : "有新版本";
+    } else {
+      dom.updateStateTag.dataset.tone = "neutral";
+      dom.updateStateTag.textContent = "已是最新";
+    }
+
+    dom.updateMetaBox.hidden = false;
+    dom.updateAssetName.textContent = latest.assetName || "--";
+    const metaParts = [];
+    if (latest.assetSize > 0) metaParts.push(formatBytes(latest.assetSize));
+    if (latest.publishedAt) metaParts.push(formatTime(latest.publishedAt));
+    dom.updateAssetMeta.textContent = metaParts.join(" · ") || "--";
+    dom.updateAssetSha.textContent = latest.sha256 || "拉取时自动校验";
+
+    if (latest.notes) {
+      dom.updateNotes.textContent = latest.notes;
+      dom.updateNotes.hidden = false;
+    } else {
+      dom.updateNotes.hidden = true;
+    }
+
+    if (latest.releaseUrl && typeof latest.releaseUrl === "string") {
+      dom.linkGithubRelease.href = latest.releaseUrl;
+      dom.linkGithubRelease.hidden = false;
+    } else {
+      dom.linkGithubRelease.hidden = true;
+    }
+  } else {
+    dom.updateLatestVersion.textContent = "未检查";
+    dom.updateStateTag.hidden = true;
+    dom.updateMetaBox.hidden = true;
+    dom.linkGithubRelease.hidden = true;
+  }
+
+  const inProgress = dl.state === "downloading" || dl.state === "verifying";
+  dom.btnFetchUpdate.hidden = !latest || dl.state === "ready";
+  dom.btnFetchUpdate.disabled = inProgress;
+  dom.btnDownloadUpdate.hidden = dl.state !== "ready";
+  if (dl.state === "ready" && dl.readyFile) {
+    dom.btnDownloadUpdate.download = dl.readyFile;
+  }
+
+  if (inProgress) {
+    dom.updateProgressBox.hidden = false;
+    const pct = Math.max(0, Math.min(100, Number(dl.percent || 0)));
+    dom.updateProgressBar.value = pct;
+    dom.updateProgressPct.textContent = `${pct}%`;
+    if (dl.state === "verifying") {
+      dom.updateProgressLabel.textContent = "下载完成，正在校验 SHA-256...";
+    } else if (dl.totalBytes > 0) {
+      dom.updateProgressLabel.textContent = `正在拉取 ${formatBytes(dl.downloadedBytes)} / ${formatBytes(dl.totalBytes)}`;
+    } else {
+      dom.updateProgressLabel.textContent = `正在拉取 ${formatBytes(dl.downloadedBytes)}...`;
+    }
+    if (!appState.updatePollTimer) {
+      appState.updatePollTimer = setInterval(() => {
+        loadUpdateStatus();
+      }, 1000);
+    }
+  } else {
+    stopUpdatePolling();
+    dom.updateProgressBox.hidden = true;
+    if (dl.state === "ready") {
+      hideElement(dom.updateError);
+      showFeedback(dom.updateFeedback, `v${dl.readyVersion || latest?.latestVersion || ""} 已通过 SHA-256 校验，可点击「下载 .fpk 到本地」。`, true);
+    } else if (dl.state === "error" && dl.error) {
+      hideElement(dom.updateFeedback);
+      showAlert(dom.updateError, dl.error);
+    }
+  }
+}
+
+async function loadUpdateStatus() {
+  try {
+    const snap = await apiRequest("./api/v1/update");
+    renderUpdateSnapshot(snap);
+  } catch {
+    // Silent on passive status poll.
+  }
+}
+
+async function handleCheckUpdate(silent = false) {
+  if (!silent) {
+    hideElement(dom.updateError);
+    hideElement(dom.updateFeedback);
+    dom.btnCheckUpdate.disabled = true;
+  }
+  try {
+    const snap = await apiRequest("./api/v1/update/check", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    renderUpdateSnapshot(snap);
+    if (!silent) {
+      if (snap?.latest?.hasUpdate) {
+        showFeedback(dom.updateFeedback, `发现 GitHub 新版本 v${snap.latest.latestVersion}。`, true);
+      } else {
+        showFeedback(dom.updateFeedback, "当前已是 GitHub 最新版本。");
+      }
+    }
+  } catch (err) {
+    if (!silent) {
+      showAlert(dom.updateError, err.message || "检查更新失败");
+    }
+  } finally {
+    if (!silent) {
+      dom.btnCheckUpdate.disabled = false;
+    }
+  }
+}
+
+async function handleFetchUpdate() {
+  hideElement(dom.updateError);
+  hideElement(dom.updateFeedback);
+  dom.btnFetchUpdate.disabled = true;
+  try {
+    const snap = await apiRequest("./api/v1/update/fetch", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    renderUpdateSnapshot(snap);
+  } catch (err) {
+    showAlert(dom.updateError, err.message || "启动在线拉取失败");
+    dom.btnFetchUpdate.disabled = false;
+  }
+}
+
 /* ---------------- Screenshots ---------------- */
 
 function formatBytes(bytes) {
@@ -1073,6 +1261,13 @@ function bindEvents() {
   });
   dom.tabCapture.addEventListener("click", () => switchSettingsTab("capture"));
   dom.tabHA.addEventListener("click", () => switchSettingsTab("ha"));
+  dom.tabUpdate.addEventListener("click", () => {
+    switchSettingsTab("update");
+    loadUpdateStatus();
+  });
+
+  dom.btnCheckUpdate.addEventListener("click", () => handleCheckUpdate(false));
+  dom.btnFetchUpdate.addEventListener("click", handleFetchUpdate);
 
   dom.btnTakeScreenshot.addEventListener("click", handleTakeScreenshot);
   dom.btnOpenScreenshots.addEventListener("click", () => {
@@ -1154,6 +1349,8 @@ async function init() {
   bindEvents();
   await Promise.all([loadConfig(), loadRemote(), pollStatus()]);
   appState.statusTimer = setInterval(pollStatus, POLL_INTERVAL_MS);
+  // Silently check GitHub Releases once on startup to surface an update dot when newer version exists.
+  handleCheckUpdate(true);
 }
 
 init();

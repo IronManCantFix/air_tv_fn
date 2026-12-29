@@ -19,6 +19,7 @@ import (
 	"github.com/IronManCantFix/air_tv_fn/internal/config"
 	"github.com/IronManCantFix/air_tv_fn/internal/remote"
 	"github.com/IronManCantFix/air_tv_fn/internal/screenshot"
+	"github.com/IronManCantFix/air_tv_fn/internal/update"
 )
 
 const (
@@ -88,6 +89,7 @@ type Deps struct {
 	Screenshots        *screenshot.Service
 	Remote             func() remote.Controller
 	UpdateRemoteConfig func(context.Context, RemoteConfigPatch) error
+	Updater            *update.Service
 	WHEPProxy          func() http.Handler
 	HLSProxy           func() http.Handler
 	WebHandler         http.Handler
@@ -218,6 +220,14 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleRemoteTest(w, req)
 	case strippedEscaped == "/api/v1/remote/config":
 		s.handleRemoteConfig(w, req)
+	case strippedEscaped == "/api/v1/update":
+		s.handleUpdateStatus(w, req)
+	case strippedEscaped == "/api/v1/update/check":
+		s.handleUpdateCheck(w, req)
+	case strippedEscaped == "/api/v1/update/fetch":
+		s.handleUpdateFetch(w, req)
+	case strippedEscaped == "/api/v1/update/download":
+		s.handleUpdateDownload(w, req)
 	case strippedEscaped == "/stream/whep" || strings.HasPrefix(strippedEscaped, "/stream/whep/"):
 		s.handleWHEP(w, req)
 	case strippedEscaped == "/stream/hls" || strings.HasPrefix(strippedEscaped, "/stream/hls/"):
@@ -672,6 +682,99 @@ func (s *server) handleRemoteConfig(w http.ResponseWriter, r *http.Request) {
 		HABaseURL:  patch.HABaseURL,
 		Configured: s.remoteConfigured(),
 	})
+}
+
+func (s *server) handleUpdateStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w, http.MethodGet)
+		return
+	}
+	if s.deps.Updater == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "在线更新服务暂不可用")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.deps.Updater.Snapshot())
+}
+
+func (s *server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if !consumeOptionalEmptyJSON(w, r) {
+		return
+	}
+	if s.deps.Updater == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "在线更新服务暂不可用")
+		return
+	}
+	if _, err := s.deps.Updater.Check(r.Context()); err != nil {
+		if errors.Is(err, update.ErrNoRelease) {
+			writeError(w, http.StatusNotFound, "update_not_found", "GitHub 上暂未找到可用的 x86_64 安装包")
+			return
+		}
+		writeError(w, http.StatusBadGateway, "update_check_failed", "连接 GitHub 检查最新版本失败，请确认 NAS 可访问外网")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.deps.Updater.Snapshot())
+}
+
+func (s *server) handleUpdateFetch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if !consumeOptionalEmptyJSON(w, r) {
+		return
+	}
+	if s.deps.Updater == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "在线更新服务暂不可用")
+		return
+	}
+	if _, err := s.deps.Updater.StartFetch(r.Context()); err != nil {
+		switch {
+		case errors.Is(err, update.ErrDownloadInProgress):
+			writeError(w, http.StatusConflict, "update_busy", "新版本安装包正在下载中，请稍候")
+		case errors.Is(err, update.ErrNoRelease):
+			writeError(w, http.StatusNotFound, "update_not_found", "未找到可下载的新版本安装包")
+		case errors.Is(err, update.ErrUntrustedURL):
+			writeError(w, http.StatusBadGateway, "update_untrusted_url", "拒绝非 GitHub 官方下载地址")
+		default:
+			writeError(w, http.StatusBadGateway, "update_fetch_failed", "拉取 GitHub 安装包失败，请重试")
+		}
+		return
+	}
+	writeJSON(w, http.StatusAccepted, s.deps.Updater.Snapshot())
+}
+
+func (s *server) handleUpdateDownload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeMethodNotAllowed(w, http.MethodGet, http.MethodHead)
+		return
+	}
+	if s.deps.Updater == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "在线更新服务暂不可用")
+		return
+	}
+	name, rc, size, err := s.deps.Updater.OpenReady()
+	if err != nil {
+		writeError(w, http.StatusNotFound, "update_not_ready", "尚未拉取并校验新版本安装包，请先点击拉取")
+		return
+	}
+	defer rc.Close()
+
+	h := w.Header()
+	h.Set("Content-Type", "application/octet-stream")
+	h.Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))
+	h.Set("Content-Length", fmt.Sprintf("%d", size))
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = io.Copy(w, rc)
 }
 
 func (s *server) handleWHEP(w http.ResponseWriter, r *http.Request) {

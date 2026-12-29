@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/IronManCantFix/air_tv_fn/internal/remote"
 	"github.com/IronManCantFix/air_tv_fn/internal/screenshot"
 	"github.com/IronManCantFix/air_tv_fn/internal/state"
+	"github.com/IronManCantFix/air_tv_fn/internal/update"
 	"github.com/IronManCantFix/air_tv_fn/web"
 )
 
@@ -273,9 +275,13 @@ func Run(ctx context.Context, p Paths, opts RunOptions) error {
 		},
 		Screenshots: screenshots,
 		Remote:      getRemote,
-		WHEPProxy:   backend.WHEPProxy,
-		HLSProxy:    backend.HLSProxy,
-		WebHandler:  web.Handler(),
+		Updater: update.NewService(update.Options{
+			CurrentVersion: opts.Version,
+			CacheDir:       filepath.Join(p.TmpDir, "updates"),
+		}),
+		WHEPProxy:  backend.WHEPProxy,
+		HLSProxy:   backend.HLSProxy,
+		WebHandler: web.Handler(),
 	})
 
 	runCtx, cancelRun := context.WithCancel(ctx)

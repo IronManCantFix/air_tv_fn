@@ -21,6 +21,7 @@ import (
 	"github.com/IronManCantFix/air_tv_fn/internal/config"
 	"github.com/IronManCantFix/air_tv_fn/internal/remote"
 	"github.com/IronManCantFix/air_tv_fn/internal/screenshot"
+	"github.com/IronManCantFix/air_tv_fn/internal/update"
 )
 
 var testPNG = []byte{
@@ -923,4 +924,30 @@ func TestOriginValidationAllowsForwardedHost(t *testing.T) {
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, bad)
 	assertErrorJSON(t, rec, http.StatusForbidden, "forbidden_origin")
+}
+
+func TestUpdateRoutes(t *testing.T) {
+	upd := update.NewService(update.Options{
+		CurrentVersion: "0.1.7",
+		CacheDir:       t.TempDir(),
+	})
+	h := New(Deps{Updater: upd})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/update", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/update = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/update", nil))
+	assertErrorJSON(t, rec, http.StatusMethodNotAllowed, "method_not_allowed")
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/update/check", nil))
+	assertErrorJSON(t, rec, http.StatusMethodNotAllowed, "method_not_allowed")
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/update/download", nil))
+	assertErrorJSON(t, rec, http.StatusNotFound, "update_not_ready")
 }
