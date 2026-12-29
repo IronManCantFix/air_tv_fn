@@ -1,0 +1,1090 @@
+import {
+  statusLabel,
+  statusTone,
+  remoteAvailability,
+  formatCapture,
+  remoteErrorMessage,
+} from "./state.mjs";
+
+const POLL_INTERVAL_MS = 2000;
+const ICE_GATHER_TIMEOUT_MS = 1500;
+const FEEDBACK_TIMEOUT_MS = 3200;
+
+const OVERLAY_HINTS = {
+  stopped: "采集管线已停止，可在下方设置中点击「启动采集」。",
+  connecting: "正在通过局域网 ADB 连接电视。",
+  awaiting_authorization: "请在电视屏幕上确认「允许 USB 调试」授权此 NAS。",
+  starting: "正在启动 scrcpy 与本地转发管线。",
+  screen_off: "电视当前处于息屏或休眠状态，唤醒电视后将自动恢复画面。",
+  backoff: "采集连接已中断，后台正在按退避策略自动重连。",
+  offline: "无法连接电视，请确认电视已开机并启用网络调试（ADB over TCP）。",
+  error: "采集管线异常，请检查下方电视配置或错误信息。",
+  unconfigured: "尚未配置电视 IP，请在下方设置中填写并保存。",
+};
+
+const ADB_STATE_LABELS = {
+  authorized: "连接成功，电视已授权调试",
+  device: "连接成功，电视已授权调试",
+  unauthorized: "已连上电视，请在电视屏幕上确认「允许 USB 调试」",
+  offline: "电视离线，请检查电视电源与网络调试开关",
+  disconnected: "未连接到电视",
+  error: "电视连接异常",
+};
+
+const dom = {
+  statusDevice: document.getElementById("status-device"),
+  statusBadge: document.getElementById("status-badge"),
+  statusText: document.getElementById("status-text"),
+  statusCapture: document.getElementById("status-capture"),
+  statusVersion: document.getElementById("status-version"),
+
+  videoStage: document.getElementById("video-stage"),
+  videoEl: document.getElementById("tv-video"),
+  streamModeBadge: document.getElementById("stream-mode-badge"),
+  videoOverlay: document.getElementById("video-overlay"),
+  videoOverlayCard: document.getElementById("video-overlay-card"),
+  videoOverlayTitle: document.getElementById("video-overlay-title"),
+  videoOverlayDetail: document.getElementById("video-overlay-detail"),
+  btnOverlayRetry: document.getElementById("btn-overlay-retry"),
+  videoFeedback: document.getElementById("video-feedback"),
+  videoAlert: document.getElementById("video-alert"),
+
+  btnRefreshPlayer: document.getElementById("btn-refresh-player"),
+  btnTakeScreenshot: document.getElementById("btn-take-screenshot"),
+  btnOpenScreenshots: document.getElementById("btn-open-screenshots"),
+  btnTheater: document.getElementById("btn-theater"),
+  btnFullscreen: document.getElementById("btn-fullscreen"),
+  btnRemoteDrawer: document.getElementById("btn-remote-drawer"),
+  btnStageRemote: document.getElementById("btn-stage-remote"),
+  btnStageExit: document.getElementById("btn-stage-exit"),
+
+  remoteSection: document.getElementById("remote-section"),
+  btnCloseRemote: document.getElementById("btn-close-remote"),
+  remoteVideoWarning: document.getElementById("remote-video-warning"),
+  remoteUnconfigured: document.getElementById("remote-unconfigured"),
+  btnGotoHASettings: document.getElementById("btn-goto-ha-settings"),
+  remoteControls: document.getElementById("remote-controls"),
+  remoteFeedback: document.getElementById("remote-feedback"),
+  remoteError: document.getElementById("remote-error"),
+  remoteErrorText: document.getElementById("remote-error-text"),
+  btnRemoteErrorSettings: document.getElementById("btn-remote-error-settings"),
+  remoteButtons: Array.from(document.querySelectorAll(".remote-btn[data-action]")),
+
+  captureForm: document.getElementById("capture-settings-form"),
+  inputTvIp: document.getElementById("input-tv-ip"),
+  inputAdbPort: document.getElementById("input-adb-port"),
+  selectResolution: document.getElementById("select-resolution"),
+  selectFps: document.getElementById("select-fps"),
+  inputBitrate: document.getElementById("input-bitrate"),
+  btnSaveConfig: document.getElementById("btn-save-config"),
+  btnTestDevice: document.getElementById("btn-test-device"),
+  btnServiceStart: document.getElementById("btn-service-start"),
+  btnServiceStop: document.getElementById("btn-service-stop"),
+  btnServiceRestart: document.getElementById("btn-service-restart"),
+  captureFeedback: document.getElementById("capture-feedback"),
+  captureError: document.getElementById("capture-error"),
+
+  haForm: document.getElementById("ha-settings-form"),
+  inputHaUrl: document.getElementById("input-ha-url"),
+  inputHaToken: document.getElementById("input-ha-token"),
+  btnSaveHa: document.getElementById("btn-save-ha"),
+  btnTestHa: document.getElementById("btn-test-ha"),
+  haFeedback: document.getElementById("ha-feedback"),
+  haError: document.getElementById("ha-error"),
+
+  drawerBackdrop: document.getElementById("drawer-backdrop"),
+
+  screenshotsModal: document.getElementById("screenshots-modal"),
+  screenshotsCount: document.getElementById("screenshots-count"),
+  btnRefreshScreenshots: document.getElementById("btn-refresh-screenshots"),
+  btnCloseScreenshots: document.getElementById("btn-close-screenshots"),
+  screenshotsError: document.getElementById("screenshots-error"),
+  screenshotsEmpty: document.getElementById("screenshots-empty"),
+  screenshotsGrid: document.getElementById("screenshots-grid"),
+};
+
+const appState = {
+  status: null,
+  config: null,
+  remote: null,
+  remoteSending: false,
+  pollInFlight: false,
+  statusTimer: null,
+  feedbackTimers: new WeakMap(),
+
+  playerState: "idle", // idle | connecting | webrtc | hls | error
+  playerError: "",
+  pc: null,
+  whepSessionUrl: "",
+  playerReconnectTimer: null,
+  playerReconnectAttempt: 0,
+  playerGeneration: 0,
+};
+
+function showFeedback(el, text, persist = false) {
+  const prev = appState.feedbackTimers.get(el);
+  if (prev) {
+    clearTimeout(prev);
+  }
+  el.textContent = text;
+  el.hidden = false;
+  if (!persist) {
+    const timer = setTimeout(() => {
+      el.hidden = true;
+    }, FEEDBACK_TIMEOUT_MS);
+    appState.feedbackTimers.set(el, timer);
+  }
+}
+
+function hideElement(el) {
+  el.hidden = true;
+}
+
+function showAlert(el, text) {
+  el.textContent = text;
+  el.hidden = false;
+}
+
+async function apiRequest(url, options = {}) {
+  const init = {
+    credentials: "same-origin",
+    headers: {
+      Accept: "application/json",
+      ...(options.body ? { "Content-Type": "application/json" } : {}),
+      ...(options.headers || {}),
+    },
+    ...options,
+  };
+  let resp;
+  try {
+    resp = await fetch(url, init);
+  } catch {
+    const err = new Error("网络请求失败，请检查 NAS 服务是否在线");
+    err.code = "network_error";
+    throw err;
+  }
+
+  let data = null;
+  const contentType = resp.headers.get("content-type") || "";
+  if (contentType.includes("application/json")) {
+    try {
+      data = await resp.json();
+    } catch {
+      data = null;
+    }
+  }
+
+  if (!resp.ok) {
+    const errObj = data && data.error ? data.error : null;
+    const err = new Error(
+      (errObj && errObj.message) || `请求失败（HTTP ${resp.status}）`
+    );
+    err.status = resp.status;
+    err.code = (errObj && errObj.code) || `http_${resp.status}`;
+    throw err;
+  }
+  return data;
+}
+
+function normalizeRelativeUrl(raw, fallback) {
+  if (!raw || typeof raw !== "string") {
+    return fallback;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("./") || trimmed.startsWith("../")) {
+    return trimmed;
+  }
+  return fallback;
+}
+
+function resolveSameOriginUrl(locationHeader, baseUrl) {
+  if (!locationHeader) {
+    return "";
+  }
+  try {
+    const resolved = new URL(locationHeader, new URL(baseUrl, window.location.href));
+    if (resolved.origin !== window.location.origin) {
+      return "";
+    }
+    return resolved.pathname + resolved.search;
+  } catch {
+    return "";
+  }
+}
+
+/* ---------------- Video Player (WHEP + HLS Fallback) ---------------- */
+
+function teardownPlayer(resetReconnect = true) {
+  appState.playerGeneration += 1;
+
+  if (resetReconnect && appState.playerReconnectTimer) {
+    clearTimeout(appState.playerReconnectTimer);
+    appState.playerReconnectTimer = null;
+    appState.playerReconnectAttempt = 0;
+  }
+
+  if (appState.pc) {
+    try {
+      appState.pc.ontrack = null;
+      appState.pc.onconnectionstatechange = null;
+      appState.pc.oniceconnectionstatechange = null;
+      appState.pc.close();
+    } catch {
+      // Ignore close errors.
+    }
+    appState.pc = null;
+  }
+
+  if (appState.whepSessionUrl) {
+    const sessionUrl = appState.whepSessionUrl;
+    appState.whepSessionUrl = "";
+    fetch(sessionUrl, {
+      method: "DELETE",
+      credentials: "same-origin",
+      keepalive: true,
+    }).catch(() => {});
+  }
+
+  dom.videoEl.pause();
+  dom.videoEl.srcObject = null;
+  if (dom.videoEl.getAttribute("src")) {
+    dom.videoEl.removeAttribute("src");
+    dom.videoEl.load();
+  }
+  appState.playerState = "idle";
+}
+
+function waitForIceGathering(pc, timeoutMs) {
+  if (pc.iceGatheringState === "complete") {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      pc.removeEventListener("icegatheringstatechange", onChange);
+      clearTimeout(timer);
+      resolve();
+    };
+    const onChange = () => {
+      if (pc.iceGatheringState === "complete") {
+        finish();
+      }
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    pc.addEventListener("icegatheringstatechange", onChange);
+  });
+}
+
+function schedulePlayerReconnect() {
+  if (appState.playerReconnectTimer) {
+    return;
+  }
+  const phase = appState.status?.capture?.phase;
+  if (phase !== "streaming") {
+    return;
+  }
+  const delayMs = Math.min(2000 * Math.pow(2, appState.playerReconnectAttempt), 10000);
+  appState.playerReconnectAttempt += 1;
+  appState.playerReconnectTimer = setTimeout(() => {
+    appState.playerReconnectTimer = null;
+    if (appState.status?.capture?.phase === "streaming") {
+      connectPlayer();
+    }
+  }, delayMs);
+}
+
+function tryHLSFallback(hlsUrl, gen) {
+  if (gen !== appState.playerGeneration) {
+    return false;
+  }
+  if (!hlsUrl || typeof dom.videoEl.canPlayType !== "function") {
+    return false;
+  }
+  const canPlay = dom.videoEl.canPlayType("application/vnd.apple.mpegurl");
+  if (!canPlay) {
+    return false;
+  }
+  appState.playerState = "hls";
+  appState.playerError = "";
+  dom.videoEl.src = hlsUrl;
+  dom.videoEl.play().catch(() => {});
+  renderVideoOverlay();
+  return true;
+}
+
+async function connectPlayer() {
+  teardownPlayer(false);
+  const gen = appState.playerGeneration;
+  appState.playerState = "connecting";
+  appState.playerError = "";
+  renderVideoOverlay();
+
+  const whepUrl = normalizeRelativeUrl(
+    appState.status?.webrtcUrl ?? appState.status?.webrtc_url,
+    "./stream/whep"
+  );
+  const hlsUrl = normalizeRelativeUrl(
+    appState.status?.hlsUrl ?? appState.status?.hls_url,
+    "./stream/hls/index.m3u8"
+  );
+
+  if (typeof window.RTCPeerConnection !== "function") {
+    if (!tryHLSFallback(hlsUrl, gen)) {
+      appState.playerState = "error";
+      appState.playerError = "当前浏览器不支持 WebRTC，且不支持原生 HLS 播放。";
+      renderVideoOverlay();
+    }
+    return;
+  }
+
+  const pc = new RTCPeerConnection({ iceServers: [] });
+  appState.pc = pc;
+
+  try {
+    pc.addTransceiver("video", { direction: "recvonly" });
+
+    pc.ontrack = (event) => {
+      if (gen !== appState.playerGeneration) {
+        return;
+      }
+      const stream = event.streams && event.streams[0]
+        ? event.streams[0]
+        : new MediaStream([event.track]);
+      dom.videoEl.srcObject = stream;
+      dom.videoEl.play().catch(() => {});
+      appState.playerState = "webrtc";
+      appState.playerError = "";
+      appState.playerReconnectAttempt = 0;
+      renderVideoOverlay();
+    };
+
+    const handleDisconnect = () => {
+      if (gen !== appState.playerGeneration) {
+        return;
+      }
+      const state = pc.connectionState || pc.iceConnectionState;
+      if (state === "connected") {
+        appState.playerState = "webrtc";
+        appState.playerError = "";
+        appState.playerReconnectAttempt = 0;
+        renderVideoOverlay();
+      } else if (state === "failed" || state === "disconnected" || state === "closed") {
+        if (!tryHLSFallback(hlsUrl, gen)) {
+          appState.playerState = "error";
+          appState.playerError = "播放器 WebRTC 连接中断，正在自动重试或可点击「刷新播放器」。";
+          renderVideoOverlay();
+          schedulePlayerReconnect();
+        }
+      }
+    };
+
+    pc.onconnectionstatechange = handleDisconnect;
+    pc.oniceconnectionstatechange = handleDisconnect;
+
+    const offer = await pc.createOffer();
+    if (gen !== appState.playerGeneration) return;
+    await pc.setLocalDescription(offer);
+    await waitForIceGathering(pc, ICE_GATHER_TIMEOUT_MS);
+    if (gen !== appState.playerGeneration) return;
+
+    const resp = await fetch(whepUrl, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/sdp",
+        Accept: "application/sdp",
+      },
+      body: pc.localDescription.sdp,
+    });
+
+    if (gen !== appState.playerGeneration) return;
+
+    if (!resp.ok) {
+      throw new Error(`WHEP 信令失败（HTTP ${resp.status}）`);
+    }
+
+    const locationHeader = resp.headers.get("Location");
+    if (locationHeader) {
+      appState.whepSessionUrl = resolveSameOriginUrl(locationHeader, whepUrl);
+    }
+
+    const answerSdp = await resp.text();
+    if (gen !== appState.playerGeneration) return;
+
+    await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+  } catch (err) {
+    if (gen !== appState.playerGeneration) {
+      return;
+    }
+    teardownPlayer(false);
+    const nextGen = appState.playerGeneration;
+    if (!tryHLSFallback(hlsUrl, nextGen)) {
+      appState.playerState = "error";
+      appState.playerError = err && err.message
+        ? `播放器连接失败：${err.message}`
+        : "播放器连接失败，请点击「刷新播放器」重试。";
+      renderVideoOverlay();
+      schedulePlayerReconnect();
+    }
+  }
+}
+
+/* ---------------- Status & Rendering ---------------- */
+
+function renderVideoOverlay() {
+  const status = appState.status;
+  const phase = status?.capture?.phase || "";
+  const streamReady = Boolean(status?.stream?.ready);
+  const lastError = status?.lastError ?? status?.last_error ?? "";
+
+  if (appState.playerState === "webrtc") {
+    dom.streamModeBadge.textContent = "WebRTC 实时";
+  } else if (appState.playerState === "hls") {
+    dom.streamModeBadge.textContent = "HLS 回退";
+  } else if (appState.playerState === "connecting") {
+    dom.streamModeBadge.textContent = "建立播放连接";
+  } else if (appState.playerState === "error") {
+    dom.streamModeBadge.textContent = "播放器异常";
+  } else {
+    dom.streamModeBadge.textContent = "未连接";
+  }
+
+  const videoAvailable = phase === "streaming" && (appState.playerState === "webrtc" || appState.playerState === "hls");
+  dom.remoteVideoWarning.hidden = videoAvailable || !remoteAvailability(appState.remote);
+
+  if (videoAvailable) {
+    dom.videoOverlay.hidden = true;
+    return;
+  }
+
+  dom.videoOverlay.hidden = false;
+
+  if (!status) {
+    dom.videoOverlayCard.dataset.tone = "neutral";
+    dom.videoOverlayTitle.textContent = "未获取到服务状态";
+    dom.videoOverlayDetail.textContent = "正在连接 AIR_TV 后端服务。";
+    dom.btnOverlayRetry.hidden = true;
+    return;
+  }
+
+  if (phase === "streaming") {
+    if (appState.playerState === "error") {
+      dom.videoOverlayCard.dataset.tone = "error";
+      dom.videoOverlayTitle.textContent = "播放器连接异常";
+      dom.videoOverlayDetail.textContent = appState.playerError || "视频流播放失败，可尝试手动刷新播放器。";
+      dom.btnOverlayRetry.hidden = false;
+      return;
+    }
+    dom.videoOverlayCard.dataset.tone = "warn";
+    dom.videoOverlayTitle.textContent = streamReady ? "正在建立视频播放" : "采集已启动，等待关键帧";
+    dom.videoOverlayDetail.textContent = "后台采集正在运行，正在协商本地 WebRTC 画面。";
+    dom.btnOverlayRetry.hidden = false;
+    return;
+  }
+
+  const tone = statusTone(phase);
+  dom.videoOverlayCard.dataset.tone = tone;
+  dom.videoOverlayTitle.textContent = statusLabel(phase);
+
+  let detail = OVERLAY_HINTS[phase] || "当前无可用画面。";
+  if (phase === "backoff" && status.capture?.attempt > 0) {
+    detail = `${detail}（第 ${status.capture.attempt} 次重试）`;
+  }
+  if (lastError) {
+    detail = `${detail} 详情：${lastError}`;
+  }
+  dom.videoOverlayDetail.textContent = detail;
+  dom.btnOverlayRetry.hidden = true;
+}
+
+function renderStatus(status) {
+  appState.status = status;
+
+  const ip = status?.device?.ip || "";
+  const port = status?.device?.port || 5555;
+  dom.statusDevice.textContent = ip ? `电视 ${ip}:${port}` : "未配置电视";
+
+  const phase = status?.capture?.phase || (ip ? "stopped" : "unconfigured");
+  dom.statusBadge.dataset.tone = statusTone(phase);
+  dom.statusText.textContent = statusLabel(phase);
+  dom.statusCapture.textContent = formatCapture(status?.capture);
+  dom.statusVersion.textContent = status?.version ? `v${status.version}` : "v--";
+
+  const shouldPlay = phase === "streaming" && (status?.stream?.ready !== false);
+  if (shouldPlay) {
+    if (appState.playerState === "idle") {
+      connectPlayer();
+    }
+  } else if (appState.playerState !== "idle") {
+    teardownPlayer(true);
+  }
+
+  renderVideoOverlay();
+}
+
+async function pollStatus() {
+  if (appState.pollInFlight) {
+    return;
+  }
+  appState.pollInFlight = true;
+  try {
+    const status = await apiRequest("./api/v1/status");
+    hideElement(dom.videoAlert);
+    renderStatus(status);
+  } catch (err) {
+    dom.statusBadge.dataset.tone = "error";
+    dom.statusText.textContent = statusLabel("error");
+    showAlert(dom.videoAlert, err.message || "无法获取服务状态");
+  } finally {
+    appState.pollInFlight = false;
+  }
+}
+
+/* ---------------- Remote Control ---------------- */
+
+function renderRemote(remote) {
+  appState.remote = remote;
+  const available = remoteAvailability(remote);
+
+  dom.remoteUnconfigured.hidden = available;
+  dom.remoteControls.hidden = !available;
+
+  // Update HA token placeholder to reflect configured state without exposing token.
+  if (remote && remote.configured) {
+    dom.inputHaToken.placeholder = "已配置（留空保持不变）";
+  } else {
+    dom.inputHaToken.placeholder = "填写 Home Assistant 长期访问令牌";
+  }
+
+  if (available) {
+    const actionMap = new Map();
+    for (const item of remote.actions) {
+      if (item && item.action) {
+        actionMap.set(item.action, item);
+      }
+    }
+
+    for (const btn of dom.remoteButtons) {
+      const actionId = btn.dataset.action;
+      const spec = actionMap.get(actionId);
+      const enabled = Boolean(spec && spec.enabled !== false);
+      btn.dataset.available = enabled ? "true" : "false";
+      btn.disabled = appState.remoteSending || !enabled;
+      if (spec && spec.label) {
+        const labelEl = btn.querySelector(".remote-label");
+        if (labelEl) {
+          labelEl.textContent = spec.label;
+        }
+        btn.setAttribute("aria-label", spec.label);
+      }
+    }
+  }
+
+  renderVideoOverlay();
+}
+
+async function loadRemote() {
+  try {
+    const data = await apiRequest("./api/v1/remote");
+    renderRemote(data);
+  } catch (err) {
+    renderRemote({ configured: false, actions: [] });
+    dom.remoteErrorText.textContent = remoteErrorMessage(err.code, err.message);
+    dom.remoteError.hidden = false;
+  }
+}
+
+function setRemoteBusy(busy, activeBtn = null) {
+  appState.remoteSending = busy;
+  dom.remoteControls.setAttribute("aria-busy", busy ? "true" : "false");
+  for (const btn of dom.remoteButtons) {
+    const available = btn.dataset.available !== "false";
+    btn.disabled = busy || !available;
+    btn.classList.toggle("is-sending", Boolean(busy && btn === activeBtn));
+  }
+}
+
+async function sendRemoteAction(actionId, label, btn) {
+  if (appState.remoteSending || !remoteAvailability(appState.remote)) {
+    return;
+  }
+
+  hideElement(dom.remoteError);
+  setRemoteBusy(true, btn);
+
+  try {
+    // Single attempt only — infrared commands are non-idempotent and must never auto-retry.
+    await apiRequest("./api/v1/remote/actions", {
+      method: "POST",
+      body: JSON.stringify({ action: actionId }),
+    });
+    showFeedback(dom.remoteFeedback, `已提交：${label}`);
+  } catch (err) {
+    hideElement(dom.remoteFeedback);
+    dom.remoteErrorText.textContent = remoteErrorMessage(err.code, err.message);
+    dom.remoteError.hidden = false;
+  } finally {
+    setRemoteBusy(false, null);
+  }
+}
+
+/* ---------------- Config & Settings ---------------- */
+
+function populateConfigForm(cfg) {
+  appState.config = cfg;
+  if (!cfg || typeof cfg !== "object") {
+    return;
+  }
+  if (cfg.device) {
+    dom.inputTvIp.value = cfg.device.ip || "";
+    dom.inputAdbPort.value = String(cfg.device.adb_port || cfg.device.port || 5555);
+  }
+  if (cfg.capture) {
+    if (cfg.capture.resolution) {
+      dom.selectResolution.value = cfg.capture.resolution;
+    }
+    if (cfg.capture.fps) {
+      dom.selectFps.value = String(cfg.capture.fps);
+    }
+    const bitrate = cfg.capture.bitrate_mbps ?? cfg.capture.bitrateMbps;
+    if (bitrate) {
+      dom.inputBitrate.value = String(bitrate);
+    }
+  }
+  if (cfg.remote) {
+    dom.inputHaUrl.value = cfg.remote.ha_base_url ?? cfg.remote.haBaseUrl ?? "";
+  }
+}
+
+async function loadConfig() {
+  try {
+    const cfg = await apiRequest("./api/v1/config");
+    populateConfigForm(cfg);
+  } catch (err) {
+    showAlert(dom.captureError, err.message || "读取配置失败");
+  }
+}
+
+async function handleSaveCaptureConfig(event) {
+  event.preventDefault();
+  hideElement(dom.captureError);
+  hideElement(dom.captureFeedback);
+
+  const ip = dom.inputTvIp.value.trim();
+  const adbPort = Number.parseInt(dom.inputAdbPort.value, 10);
+  const resolution = dom.selectResolution.value;
+  const fps = Number.parseInt(dom.selectFps.value, 10);
+  const bitrateMbps = Number.parseInt(dom.inputBitrate.value, 10);
+
+  if (!Number.isInteger(adbPort) || adbPort < 1 || adbPort > 65535) {
+    showAlert(dom.captureError, "ADB 端口必须在 1 到 65535 之间。");
+    return;
+  }
+  if (!Number.isInteger(bitrateMbps) || bitrateMbps < 2 || bitrateMbps > 12) {
+    showAlert(dom.captureError, "码率必须在 2 到 12 Mbps 之间。");
+    return;
+  }
+
+  const base = appState.config ? JSON.parse(JSON.stringify(appState.config)) : { schema_version: 1 };
+  const payload = {
+    ...base,
+    schema_version: base.schema_version || 1,
+    device: {
+      ...(base.device || {}),
+      ip,
+      adb_port: adbPort,
+    },
+    capture: {
+      ...(base.capture || {}),
+      resolution,
+      fps,
+      bitrate_mbps: bitrateMbps,
+      codec: "h264",
+    },
+  };
+
+  dom.btnSaveConfig.disabled = true;
+  try {
+    const saved = await apiRequest("./api/v1/config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+    if (saved && typeof saved === "object" && saved.device) {
+      populateConfigForm(saved);
+    } else {
+      appState.config = payload;
+    }
+    showFeedback(dom.captureFeedback, "采集配置已保存并应用。");
+    pollStatus();
+  } catch (err) {
+    showAlert(dom.captureError, err.message || "保存配置失败");
+  } finally {
+    dom.btnSaveConfig.disabled = false;
+  }
+}
+
+async function handleTestDevice() {
+  hideElement(dom.captureError);
+  hideElement(dom.captureFeedback);
+
+  const ip = dom.inputTvIp.value.trim();
+  const port = Number.parseInt(dom.inputAdbPort.value, 10) || 5555;
+  if (!ip) {
+    showAlert(dom.captureError, "请先填写电视 IP 地址。");
+    return;
+  }
+
+  dom.btnTestDevice.disabled = true;
+  try {
+    let result;
+    try {
+      result = await apiRequest("./api/v1/device/test", {
+        method: "POST",
+        body: JSON.stringify({ ip, port }),
+      });
+    } catch (err) {
+      if (err.status === 400) {
+        result = await apiRequest("./api/v1/device/test", {
+          method: "POST",
+          body: JSON.stringify({ ip, adb_port: port }),
+        });
+      } else {
+        throw err;
+      }
+    }
+    const state = result?.state || "";
+    const msg = ADB_STATE_LABELS[state] || `电视连接测试完成（状态：${state || "未知"}）`;
+    if (state === "authorized" || state === "device") {
+      showFeedback(dom.captureFeedback, msg, true);
+    } else {
+      showAlert(dom.captureError, msg);
+    }
+  } catch (err) {
+    showAlert(dom.captureError, err.message || "测试电视连接失败");
+  } finally {
+    dom.btnTestDevice.disabled = false;
+  }
+}
+
+async function handleServiceControl(action, label) {
+  hideElement(dom.captureError);
+  hideElement(dom.captureFeedback);
+  const buttons = [dom.btnServiceStart, dom.btnServiceStop, dom.btnServiceRestart];
+  buttons.forEach((b) => { b.disabled = true; });
+
+  try {
+    await apiRequest(`./api/v1/service/${action}`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    showFeedback(dom.captureFeedback, `已执行：${label}`);
+    await pollStatus();
+  } catch (err) {
+    showAlert(dom.captureError, err.message || `${label}失败`);
+  } finally {
+    buttons.forEach((b) => { b.disabled = false; });
+  }
+}
+
+async function handleSaveHAConfig(event) {
+  event.preventDefault();
+  hideElement(dom.haError);
+  hideElement(dom.haFeedback);
+
+  const haBaseUrl = dom.inputHaUrl.value.trim();
+  const token = dom.inputHaToken.value.trim();
+
+  if (!haBaseUrl) {
+    showAlert(dom.haError, "请填写 Home Assistant 地址。");
+    return;
+  }
+
+  const payload = { haBaseUrl };
+  if (token !== "") {
+    payload.token = token;
+  }
+
+  dom.btnSaveHa.disabled = true;
+  try {
+    await apiRequest("./api/v1/remote/config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+    // Never keep the token in the DOM after saving.
+    dom.inputHaToken.value = "";
+    hideElement(dom.remoteError);
+    showFeedback(dom.haFeedback, "Home Assistant 配置已保存（未重启视频采集）。");
+    await Promise.all([loadRemote(), loadConfig()]);
+  } catch (err) {
+    showAlert(dom.haError, remoteErrorMessage(err.code, err.message));
+  } finally {
+    dom.btnSaveHa.disabled = false;
+  }
+}
+
+async function handleTestHA() {
+  hideElement(dom.haError);
+  hideElement(dom.haFeedback);
+  dom.btnTestHa.disabled = true;
+  try {
+    await apiRequest("./api/v1/remote/test", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    showFeedback(dom.haFeedback, "Home Assistant 连接与令牌验证成功。", true);
+  } catch (err) {
+    showAlert(dom.haError, remoteErrorMessage(err.code, err.message));
+  } finally {
+    dom.btnTestHa.disabled = false;
+  }
+}
+
+/* ---------------- Screenshots ---------------- */
+
+function formatBytes(bytes) {
+  const num = Number(bytes || 0);
+  if (num < 1024) return `${num} B`;
+  if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
+  return `${(num / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatTime(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return date.toLocaleString("zh-CN", { hour12: false });
+}
+
+async function handleTakeScreenshot() {
+  hideElement(dom.videoAlert);
+  dom.btnTakeScreenshot.disabled = true;
+  try {
+    const snap = await apiRequest("./api/v1/screenshots", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    const name = snap?.name ? `（${snap.name}）` : "";
+    showFeedback(dom.videoFeedback, `截图已保存${name}`);
+    if (!dom.screenshotsModal.hidden) {
+      await loadScreenshots();
+    }
+  } catch (err) {
+    showAlert(dom.videoAlert, err.message || "截图失败");
+  } finally {
+    dom.btnTakeScreenshot.disabled = false;
+  }
+}
+
+async function loadScreenshots() {
+  hideElement(dom.screenshotsError);
+  dom.screenshotsGrid.textContent = "";
+  try {
+    const data = await apiRequest("./api/v1/screenshots");
+    const list = Array.isArray(data)
+      ? data
+      : Array.isArray(data?.screenshots)
+        ? data.screenshots
+        : Array.isArray(data?.items)
+          ? data.items
+          : [];
+
+    dom.screenshotsCount.textContent = `${list.length} 张`;
+    dom.screenshotsEmpty.hidden = list.length > 0;
+
+    for (const item of list) {
+      if (!item || !item.name) continue;
+      const url = `./api/v1/screenshots/${encodeURIComponent(item.name)}`;
+
+      const card = document.createElement("article");
+      card.className = "screenshot-item";
+
+      const img = document.createElement("img");
+      img.className = "screenshot-thumb";
+      img.src = url;
+      img.loading = "lazy";
+      img.alt = `电视截图 ${item.name}`;
+
+      const meta = document.createElement("div");
+      meta.className = "screenshot-meta";
+
+      const nameEl = document.createElement("div");
+      nameEl.className = "screenshot-name";
+      nameEl.textContent = item.name;
+
+      const subEl = document.createElement("div");
+      subEl.className = "screenshot-sub";
+      const created = formatTime(item.createdAt ?? item.created_at);
+      subEl.textContent = [formatBytes(item.size), created].filter(Boolean).join(" · ");
+
+      const links = document.createElement("div");
+      links.className = "screenshot-links";
+
+      const openLink = document.createElement("a");
+      openLink.className = "screenshot-link";
+      openLink.href = url;
+      openLink.target = "_blank";
+      openLink.rel = "noopener noreferrer";
+      openLink.textContent = "查看原图";
+
+      const dlLink = document.createElement("a");
+      dlLink.className = "screenshot-link";
+      dlLink.href = url;
+      dlLink.download = item.name;
+      dlLink.textContent = "下载";
+
+      links.append(openLink, dlLink);
+      meta.append(nameEl, subEl, links);
+      card.append(img, meta);
+      dom.screenshotsGrid.append(card);
+    }
+  } catch (err) {
+    showAlert(dom.screenshotsError, err.message || "加载历史截图失败");
+  }
+}
+
+/* ---------------- Drawer, Theater & Fullscreen ---------------- */
+
+function setRemoteDrawerOpen(open) {
+  document.body.classList.toggle("remote-drawer-open", open);
+  dom.drawerBackdrop.hidden = !open;
+  dom.btnRemoteDrawer.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+function setTheaterMode(enabled) {
+  document.body.classList.toggle("theater-mode", enabled);
+  dom.btnTheater.setAttribute("aria-pressed", enabled ? "true" : "false");
+  if (!enabled) {
+    setRemoteDrawerOpen(false);
+  }
+}
+
+async function handleFullscreen() {
+  if (document.fullscreenElement) {
+    try {
+      await document.exitFullscreen();
+    } catch {
+      // Ignore exit error.
+    }
+    return;
+  }
+
+  if (typeof dom.videoStage.requestFullscreen === "function") {
+    try {
+      await dom.videoStage.requestFullscreen();
+      return;
+    } catch {
+      // Fallback to in-app theater mode when iframe restricts Fullscreen API.
+    }
+  }
+
+  setTheaterMode(true);
+  showFeedback(dom.videoFeedback, "当前容器限制全屏 API，已切换为应用内剧场模式。");
+}
+
+function jumpToHASettings() {
+  setRemoteDrawerOpen(false);
+  setTheaterMode(false);
+  if (document.fullscreenElement && typeof document.exitFullscreen === "function") {
+    document.exitFullscreen().catch(() => {});
+  }
+  dom.haForm.scrollIntoView({ behavior: "smooth", block: "center" });
+  dom.inputHaUrl.focus();
+}
+
+/* ---------------- Event Binding & Init ---------------- */
+
+function bindEvents() {
+  dom.btnRefreshPlayer.addEventListener("click", () => {
+    connectPlayer();
+  });
+  dom.btnOverlayRetry.addEventListener("click", () => {
+    connectPlayer();
+  });
+
+  dom.btnTakeScreenshot.addEventListener("click", handleTakeScreenshot);
+  dom.btnOpenScreenshots.addEventListener("click", () => {
+    dom.screenshotsModal.hidden = false;
+    loadScreenshots();
+  });
+  dom.btnRefreshScreenshots.addEventListener("click", loadScreenshots);
+  dom.btnCloseScreenshots.addEventListener("click", () => {
+    dom.screenshotsModal.hidden = true;
+  });
+  dom.screenshotsModal.addEventListener("click", (event) => {
+    if (event.target === dom.screenshotsModal) {
+      dom.screenshotsModal.hidden = true;
+    }
+  });
+
+  dom.btnTheater.addEventListener("click", () => {
+    setTheaterMode(!document.body.classList.contains("theater-mode"));
+  });
+  dom.btnFullscreen.addEventListener("click", handleFullscreen);
+
+  const toggleDrawer = () => {
+    const isOpen = document.body.classList.contains("remote-drawer-open");
+    setRemoteDrawerOpen(!isOpen);
+  };
+  dom.btnRemoteDrawer.addEventListener("click", toggleDrawer);
+  dom.btnStageRemote.addEventListener("click", () => {
+    // Exit native fullscreen first so the fixed remote drawer is visible above the viewport.
+    if (document.fullscreenElement && typeof document.exitFullscreen === "function") {
+      document.exitFullscreen().catch(() => {});
+      setTheaterMode(true);
+    }
+    toggleDrawer();
+  });
+  dom.btnStageExit.addEventListener("click", () => {
+    if (document.fullscreenElement && typeof document.exitFullscreen === "function") {
+      document.exitFullscreen().catch(() => {});
+    }
+    setTheaterMode(false);
+  });
+  dom.btnCloseRemote.addEventListener("click", () => setRemoteDrawerOpen(false));
+  dom.drawerBackdrop.addEventListener("click", () => setRemoteDrawerOpen(false));
+
+  dom.btnGotoHASettings.addEventListener("click", jumpToHASettings);
+  dom.btnRemoteErrorSettings.addEventListener("click", jumpToHASettings);
+
+  for (const btn of dom.remoteButtons) {
+    btn.addEventListener("click", () => {
+      const actionId = btn.dataset.action;
+      const label = btn.getAttribute("aria-label") || actionId;
+      sendRemoteAction(actionId, label, btn);
+    });
+  }
+
+  dom.captureForm.addEventListener("submit", handleSaveCaptureConfig);
+  dom.btnTestDevice.addEventListener("click", handleTestDevice);
+  dom.btnServiceStart.addEventListener("click", () => handleServiceControl("start", "启动采集"));
+  dom.btnServiceStop.addEventListener("click", () => handleServiceControl("stop", "停止采集"));
+  dom.btnServiceRestart.addEventListener("click", () => handleServiceControl("restart", "重启采集"));
+
+  dom.haForm.addEventListener("submit", handleSaveHAConfig);
+  dom.btnTestHa.addEventListener("click", handleTestHA);
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    if (!dom.screenshotsModal.hidden) {
+      dom.screenshotsModal.hidden = true;
+    } else if (document.body.classList.contains("remote-drawer-open")) {
+      setRemoteDrawerOpen(false);
+    } else if (document.body.classList.contains("theater-mode")) {
+      setTheaterMode(false);
+    }
+  });
+
+  window.addEventListener("pagehide", () => {
+    teardownPlayer(true);
+  });
+}
+
+async function init() {
+  bindEvents();
+  await Promise.all([loadConfig(), loadRemote(), pollStatus()]);
+  appState.statusTimer = setInterval(pollStatus, POLL_INTERVAL_MS);
+}
+
+init();

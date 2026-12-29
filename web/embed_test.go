@@ -1,0 +1,170 @@
+package web
+
+import (
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestNoExternalURL(t *testing.T) {
+	forbidden := []string{
+		"http://",
+		"https://",
+		"//cdn.",
+		`"/api/v1/`,
+		`'/api/v1/`,
+		"`/api/v1/",
+		`"/stream/`,
+		`'/stream/`,
+		"`/stream/",
+	}
+
+	err := fs.WalkDir(assets, ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		data, err := fs.ReadFile(assets, path)
+		if err != nil {
+			return err
+		}
+		content := strings.ToLower(string(data))
+		for _, token := range forbidden {
+			if strings.Contains(content, token) {
+				t.Errorf("embedded file %q contains forbidden reference %q", path, token)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk embedded assets: %v", err)
+	}
+}
+
+func TestContentSecurityPolicy(t *testing.T) {
+	h := Handler()
+
+	for _, path := range []string{"/", "/app.css", "/app.js", "/state.mjs"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status = %d, want 200", path, rec.Code)
+		}
+
+		csp := rec.Header().Get("Content-Security-Policy")
+		for _, directive := range []string{
+			"default-src 'self'",
+			"img-src 'self' data: blob:",
+			"media-src 'self' blob:",
+			"connect-src 'self'",
+			"style-src 'self'",
+			"script-src 'self'",
+			"frame-ancestors 'self'",
+			"base-uri 'self'",
+		} {
+			if !strings.Contains(csp, directive) {
+				t.Errorf("GET %s: CSP %q missing %q", path, csp, directive)
+			}
+		}
+
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("GET %s: X-Content-Type-Options = %q, want nosniff", path, got)
+		}
+		if got := rec.Header().Get("Referrer-Policy"); got != "no-referrer" {
+			t.Errorf("GET %s: Referrer-Policy = %q, want no-referrer", path, got)
+		}
+	}
+}
+
+func TestIndexHasSections(t *testing.T) {
+	h := Handler()
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /: status = %d, want 200", rec.Code)
+	}
+
+	body := rec.Body.String()
+	required := []string{
+		`id="status-bar"`,
+		`id="video-section"`,
+		`<video`,
+		`id="remote-section"`,
+		`id="settings-section"`,
+		`href="./app.css"`,
+		`src="./app.js"`,
+		`id="input-tv-ip"`,
+		`id="input-adb-port"`,
+		`id="select-resolution"`,
+		`id="select-fps"`,
+		`id="input-bitrate"`,
+		`id="input-ha-url"`,
+		`id="input-ha-token"`,
+		`type="password"`,
+		`data-action="power"`,
+		`data-action="input_switch"`,
+		`data-action="mute"`,
+		`data-action="up"`,
+		`data-action="down"`,
+		`data-action="left"`,
+		`data-action="right"`,
+		`data-action="ok"`,
+		`data-action="back"`,
+		`data-action="home"`,
+		`data-action="menu"`,
+		`data-action="volume_up"`,
+		`data-action="volume_down"`,
+		`data-action="channel_up"`,
+		`data-action="channel_down"`,
+	}
+	for _, needle := range required {
+		if !strings.Contains(body, needle) {
+			t.Errorf("index.html missing required markup %q", needle)
+		}
+	}
+
+	// Ensure strict CSP compliance (no inline style or inline event handlers).
+	for _, bad := range []string{` style="`, ` onclick="`, ` onchange="`, ` onsubmit="`} {
+		if strings.Contains(strings.ToLower(body), bad) {
+			t.Errorf("index.html must not contain inline attribute %q", bad)
+		}
+	}
+}
+
+func TestMethodNotAllowed(t *testing.T) {
+	h := Handler()
+
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch} {
+		req := httptest.NewRequest(method, "/", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s /: status = %d, want 405", method, rec.Code)
+		}
+		if allow := rec.Header().Get("Allow"); allow != "GET, HEAD" {
+			t.Errorf("%s /: Allow = %q, want %q", method, allow, "GET, HEAD")
+		}
+		if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "frame-ancestors 'self'") {
+			t.Errorf("%s /: missing CSP header on 405 response", method)
+		}
+	}
+
+	headReq := httptest.NewRequest(http.MethodHead, "/", nil)
+	headRec := httptest.NewRecorder()
+	h.ServeHTTP(headRec, headReq)
+	if headRec.Code != http.StatusOK {
+		t.Errorf("HEAD /: status = %d, want 200", headRec.Code)
+	}
+	if headRec.Body.Len() != 0 {
+		t.Errorf("HEAD /: expected empty body, got %d bytes", headRec.Body.Len())
+	}
+}
