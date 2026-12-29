@@ -11,7 +11,7 @@ func TestFFmpegArgsIsCopyOnly(t *testing.T) {
 		joined := strings.Join(args, " ")
 		required := []string{
 			"-fflags nobuffer",
-			"-probesize 32768",
+			"-probesize 131072",
 			"-analyzeduration 500000",
 			"-f h264",
 			"-use_wallclock_as_timestamps 1",
@@ -49,13 +49,13 @@ func TestFFmpegArgsIsCopyOnly(t *testing.T) {
 	})
 
 	t.Run("rtsp tcp", func(t *testing.T) {
-		args, err := FFmpegArgs("rtsp://127.0.0.1:8554/airtv", "rtsp")
+		args, err := FFmpegArgs("rtsp://p_1234:secret@127.0.0.1:8554/airtv", "rtsp")
 		if err != nil {
 			t.Fatalf("FFmpegArgs(rtsp) failed: %v", err)
 		}
 		checkCommon(t, args)
 		joined := strings.Join(args, " ")
-		if !strings.Contains(joined, "-f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/airtv") {
+		if !strings.Contains(joined, "-f rtsp -rtsp_transport tcp -pkt_size 1200 rtsp://p_1234:secret@127.0.0.1:8554/airtv") {
 			t.Fatalf("expected rtsp tcp output, got %v", args)
 		}
 	})

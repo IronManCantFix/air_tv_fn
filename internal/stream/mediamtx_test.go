@@ -30,6 +30,7 @@ func TestRenderConfigBindsLoopback(t *testing.T) {
 
 	required := []string{
 		"api: false",
+		"moq: false",
 		"rtmpAddress: 127.0.0.1:19350",
 		"rtspAddress: 127.0.0.1:18554",
 		"hlsAddress: 127.0.0.1:18888",

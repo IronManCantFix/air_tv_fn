@@ -28,7 +28,7 @@ func FFmpegArgs(publishURL string, proto string) ([]string, error) {
 		"-hide_banner",
 		"-loglevel", "warning",
 		"-fflags", "nobuffer",
-		"-probesize", "32768",
+		"-probesize", "131072",
 		"-analyzeduration", "500000",
 		"-f", "h264",
 		"-use_wallclock_as_timestamps", "1",
@@ -41,7 +41,7 @@ func FFmpegArgs(publishURL string, proto string) ([]string, error) {
 	case "rtmp":
 		args = append(args, "-f", "flv", publishURL)
 	case "rtsp":
-		args = append(args, "-f", "rtsp", "-rtsp_transport", "tcp", publishURL)
+		args = append(args, "-f", "rtsp", "-rtsp_transport", "tcp", "-pkt_size", "1200", publishURL)
 	}
 	return args, nil
 }

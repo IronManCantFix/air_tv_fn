@@ -112,7 +112,8 @@ func RenderMediaMTXConfig(o MediaMTXOptions) ([]byte, error) {
 	fmt.Fprintf(&buf, "api: false\n")
 	fmt.Fprintf(&buf, "metrics: false\n")
 	fmt.Fprintf(&buf, "pprof: false\n")
-	fmt.Fprintf(&buf, "playback: false\n\n")
+	fmt.Fprintf(&buf, "playback: false\n")
+	fmt.Fprintf(&buf, "moq: false\n\n")
 
 	fmt.Fprintf(&buf, "rtsp: true\n")
 	fmt.Fprintf(&buf, "rtspAddress: 127.0.0.1:%d\n", o.RTSPPort)

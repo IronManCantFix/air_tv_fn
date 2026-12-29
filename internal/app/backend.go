@@ -403,20 +403,20 @@ func (b *RealBackend) StartStream(
 		ffLogW.Flush()
 	}()
 
-	rtmpAddr := fmt.Sprintf("127.0.0.1:%d", rtmpPort)
-	if err := waitTCPReady(streamCtx, rtmpAddr, mtxGroup.Done(), mediamtxReadyTimeout); err != nil {
+	rtspAddr := fmt.Sprintf("127.0.0.1:%d", rtspPort)
+	if err := waitTCPReady(streamCtx, rtspAddr, mtxGroup.Done(), mediamtxReadyTimeout); err != nil {
 		return fmt.Errorf("mediamtx not ready: %w", err)
 	}
 
-	// MediaMTX RTMP internal auth requires user/pass query parameters (not rtmp://user:pass@host).
-	publishURL := fmt.Sprintf(
-		"rtmp://127.0.0.1:%d/%s?user=%s&pass=%s",
-		rtmpPort,
-		MediaMTXStreamPath,
-		url.QueryEscape(pubUser),
-		url.QueryEscape(pubPass),
-	)
-	ffmpegArgs, err := stream.FFmpegArgs(publishURL, "rtmp")
+	// Publish raw Annex B H.264 to local MediaMTX over RTSP/TCP (-c:v copy, no transcoding).
+	// RTSP carries H.264 NALUs natively over RTP without FLV/RTMP timestamp quirks.
+	publishURL := (&url.URL{
+		Scheme: "rtsp",
+		User:   url.UserPassword(pubUser, pubPass),
+		Host:   rtspAddr,
+		Path:   "/" + MediaMTXStreamPath,
+	}).String()
+	ffmpegArgs, err := stream.FFmpegArgs(publishURL, "rtsp")
 	if err != nil {
 		return fmt.Errorf("build ffmpeg args: %w", err)
 	}
