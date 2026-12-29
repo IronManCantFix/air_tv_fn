@@ -1,0 +1,16 @@
+# Build & packaging outputs (produced only by CI pipeline)
+build/
+dist/
+*.fpk
+*.fpk.sha256
+
+# Downloaded third-party binaries & archives
+third_party/cache/
+
+# Runtime & local debug artifacts
+*.sock
+*.pid
+*.log
+ha-token
+.env
+.DS_Store
