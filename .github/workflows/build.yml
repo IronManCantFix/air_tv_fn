@@ -3,6 +3,8 @@ name: AIR_TV Build and Release
 on:
   pull_request:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
   workflow_dispatch:
@@ -77,7 +79,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
           else
-            VERSION="0.0.0-pr.${GITHUB_SHA:0:7}"
+            VERSION="0.1.0-dev.${GITHUB_SHA:0:7}"
           fi
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
             -trimpath \
@@ -86,6 +88,7 @@ jobs:
             ./cmd/airtv
 
       - name: Fetch and verify pinned third-party artifacts
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         run: bash scripts/fetch-third-party.sh
 
       - name: Build unsigned check FPK (non-release)
@@ -102,9 +105,9 @@ jobs:
           retention-days: 14
 
   release:
-    name: Signed Release (fnOS x86_64)
+    name: Publish GitHub Release (fnOS x86_64)
     needs: [build]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -112,23 +115,34 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-      - name: Verify pinned versions and workflow invariants
+      - name: Download unsigned FPK from build job (branch/manual preview)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: airtv-unsigned-nonrelease-x86_64-${{ github.sha }}
+          path: dist
+
+      - name: Verify pinned versions and workflow invariants (tag release)
+        if: startsWith(github.ref, 'refs/tags/v')
         run: bash scripts/check-pins.sh
 
-      - name: Load pinned toolchain versions
+      - name: Load pinned toolchain versions (tag release)
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
           set -euo pipefail
           # shellcheck source=third_party/versions.env
           source third_party/versions.env
           printf 'GO_VERSION=%s\n' "$GO_VERSION" >> "$GITHUB_ENV"
 
-      - name: Set up Go
+      - name: Set up Go (tag release)
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
 
-      - name: Build static Linux amd64 release binary
+      - name: Build static Linux amd64 release binary (tag release)
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
           set -euo pipefail
           mkdir -p build
@@ -139,53 +153,60 @@ jobs:
             -o build/airtv \
             ./cmd/airtv
 
-      - name: Fetch and verify pinned third-party artifacts
+      - name: Fetch and verify pinned third-party artifacts (tag release)
+        if: startsWith(github.ref, 'refs/tags/v')
         run: bash scripts/fetch-third-party.sh
 
-      - name: Build signed FPK with fnpack
+      - name: Build FPK with fnpack (tag release)
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           FNPACK_CERT: ${{ secrets.FNPACK_CERT }}
           FNPACK_KEY: ${{ secrets.FNPACK_KEY }}
         run: |
           set -euo pipefail
-          if [[ -z "${FNPACK_CERT:-}" || -z "${FNPACK_KEY:-}" ]]; then
-            printf 'ERROR: FNPACK_CERT and FNPACK_KEY repository secrets are required for tag releases\n' >&2
-            exit 1
+          if [[ -n "${FNPACK_CERT:-}" && -n "${FNPACK_KEY:-}" ]]; then
+            SIGN_DIR="$(mktemp -d)"
+            chmod 0700 "$SIGN_DIR"
+            cleanup() {
+              rm -rf "$SIGN_DIR"
+            }
+            trap cleanup EXIT
+
+            write_secret_pem() {
+              local raw="$1"
+              local out="$2"
+              umask 077
+              if printf '%s' "$raw" | grep -q -- '-----BEGIN '; then
+                printf '%s\n' "$raw" > "$out"
+              else
+                printf '%s' "$raw" | base64 -d > "$out"
+              fi
+              chmod 0600 "$out"
+            }
+
+            write_secret_pem "$FNPACK_CERT" "${SIGN_DIR}/developer.crt"
+            write_secret_pem "$FNPACK_KEY" "${SIGN_DIR}/developer.key"
+
+            bash scripts/build-fnos.sh \
+              --sign \
+              --version "${GITHUB_REF_NAME}" \
+              --cert "${SIGN_DIR}/developer.crt" \
+              --key "${SIGN_DIR}/developer.key"
+            printf 'RELEASE_SIGNED=true\n' >> "$GITHUB_ENV"
+          else
+            printf 'WARNING: FNPACK_CERT / FNPACK_KEY not configured; building unsigned pre-release FPK\n'
+            bash scripts/build-fnos.sh \
+              --unsigned \
+              --version "${GITHUB_REF_NAME}"
+            printf 'RELEASE_SIGNED=false\n' >> "$GITHUB_ENV"
           fi
 
-          SIGN_DIR="$(mktemp -d)"
-          chmod 0700 "$SIGN_DIR"
-          cleanup() {
-            rm -rf "$SIGN_DIR"
-          }
-          trap cleanup EXIT
-
-          write_secret_pem() {
-            local raw="$1"
-            local out="$2"
-            umask 077
-            if printf '%s' "$raw" | grep -q -- '-----BEGIN '; then
-              printf '%s\n' "$raw" > "$out"
-            else
-              printf '%s' "$raw" | base64 -d > "$out"
-            fi
-            chmod 0600 "$out"
-          }
-
-          write_secret_pem "$FNPACK_CERT" "${SIGN_DIR}/developer.crt"
-          write_secret_pem "$FNPACK_KEY" "${SIGN_DIR}/developer.key"
-
-          bash scripts/build-fnos.sh \
-            --sign \
-            --version "${GITHUB_REF_NAME}" \
-            --cert "${SIGN_DIR}/developer.crt" \
-            --key "${SIGN_DIR}/developer.key"
-
-      - name: Upload signed release artifact
+      - name: Upload tag release artifact
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: airtv-signed-release-${{ github.ref_name }}-x86_64
-          path: dist/airtv-*-x86_64.fpk*
+          name: airtv-release-${{ github.ref_name }}-x86_64
+          path: dist/airtv-*-x86_64*.fpk*
           if-no-files-found: error
           retention-days: 90
 
@@ -194,22 +215,67 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          FPK_FILE="dist/airtv-${VERSION}-x86_64.fpk"
+          FPK_FILE="$(find dist -maxdepth 1 -type f -name '*.fpk' | head -n 1)"
+          if [[ -z "$FPK_FILE" || ! -s "$FPK_FILE" ]]; then
+            printf 'ERROR: no .fpk file found in dist/\n' >&2
+            exit 1
+          fi
           SHA_FILE="${FPK_FILE}.sha256"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+            if [[ "${RELEASE_SIGNED:-false}" == "true" ]]; then
+              RELEASE_TITLE="AIR_TV ${GITHUB_REF_NAME}"
+              IS_PRERELEASE="false"
+              SIGN_NOTE="已使用开发者证书签名（Signed FPK）。"
+            else
+              RELEASE_TITLE="AIR_TV ${GITHUB_REF_NAME} (Unsigned)"
+              IS_PRERELEASE="true"
+              SIGN_NOTE="未配置 FNPACK_CERT / FNPACK_KEY Secret，当前为无签名预发布包（仅供测试验证）。"
+            fi
+          else
+            RELEASE_TAG="preview"
+            RELEASE_TITLE="AIR_TV Preview (main)"
+            IS_PRERELEASE="true"
+            SIGN_NOTE="由 main 分支自动构建的无签名预发布包（仅供真机预检与测试，正式签名版请通过 v* 标签发布）。"
+          fi
 
           NOTES_FILE="$(mktemp)"
           trap 'rm -f "$NOTES_FILE"' EXIT
           {
-            printf '## AIR_TV %s (fnOS x86_64)\n\n' "${GITHUB_REF_NAME}"
+            printf '## %s (fnOS x86_64)\n\n' "${RELEASE_TITLE}"
             printf -- '- **Commit**: `%s`\n' "${GITHUB_SHA}"
             printf -- '- **Package**: `%s`\n' "$(basename "$FPK_FILE")"
-            printf -- '- **SHA-256**: `%s`\n\n' "$(awk '{print $1}' "$SHA_FILE")"
-            printf '> Note: CI build and signing checks pass automatically; real fnOS NAS, Android TV, browser WebRTC, and Home Assistant acceptance must be completed and recorded separately.\n'
+            printf -- '- **SHA-256**: `%s`\n' "$(awk '{print $1}' "$SHA_FILE")"
+            printf -- '- **签名状态**: %s\n\n' "${SIGN_NOTE}"
+            printf '> Note: CI 自动完成测试与打包；飞牛 NAS 安装、安卓电视 Phase 0 预检、浏览器 WebRTC 播放与 Home Assistant 实机联调需按文档逐项真机验收。\n'
           } > "$NOTES_FILE"
 
-          gh release create "${GITHUB_REF_NAME}" \
-            "$FPK_FILE" \
-            "$SHA_FILE" \
-            --title "AIR_TV ${GITHUB_REF_NAME}" \
-            --notes-file "$NOTES_FILE"
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "$FPK_FILE" "$SHA_FILE" --clobber
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              gh release edit "${RELEASE_TAG}" \
+                --title "${RELEASE_TITLE}" \
+                --target "${GITHUB_SHA}" \
+                --prerelease \
+                --notes-file "$NOTES_FILE"
+            else
+              gh release edit "${RELEASE_TAG}" \
+                --title "${RELEASE_TITLE}" \
+                --target "${GITHUB_SHA}" \
+                --prerelease=false \
+                --notes-file "$NOTES_FILE"
+            fi
+          else
+            CREATE_ARGS=(
+              release create "${RELEASE_TAG}"
+              "$FPK_FILE" "$SHA_FILE"
+              --title "${RELEASE_TITLE}"
+              --target "${GITHUB_SHA}"
+              --notes-file "$NOTES_FILE"
+            )
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh "${CREATE_ARGS[@]}"
+          fi
