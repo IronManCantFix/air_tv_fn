@@ -209,3 +209,45 @@ func TestPageSendsClientHeaderOnWrites(t *testing.T) {
 		}
 	}
 }
+
+// TestRemoteDockNeverScrolls guards the layout requirement: the right-hand remote
+// must scale with the window instead of showing its own scrollbar. The dock and its
+// contents therefore must not carry overflow-y: auto/scroll, and the D-pad must size
+// itself from viewport height rather than a fixed pixel value.
+func TestRemoteDockNeverScrolls(t *testing.T) {
+	data, err := assets.ReadFile("app.css")
+	if err != nil {
+		t.Fatalf("read app.css: %v", err)
+	}
+	css := string(data)
+
+	// Split into rule blocks so a scrollbar anywhere inside a remote selector is caught.
+	for _, block := range strings.Split(css, "}") {
+		idx := strings.Index(block, "{")
+		if idx < 0 {
+			continue
+		}
+		selector := block[:idx]
+		body := block[idx+1:]
+		if !strings.Contains(selector, "remote") && !strings.Contains(selector, "dpad") && !strings.Contains(selector, "rocker") {
+			continue
+		}
+		if strings.Contains(body, "overflow-y: auto") || strings.Contains(body, "overflow-y: scroll") {
+			t.Errorf("remote selector must not scroll: %q", strings.TrimSpace(selector))
+		}
+	}
+
+	// The dock is clipped, and the pad follows viewport height.
+	if !strings.Contains(css, ".remote-dock {\n  /* The remote must fit the window instead of scrolling") {
+		t.Error("expected the remote-dock sizing comment explaining why it must not scroll")
+	}
+	for _, want := range []string{
+		"--remote-dpad: min(196px, 22vh)",
+		"height: 100%;\n  max-height: var(--remote-dpad);",
+		"aspect-ratio: 1 / 1",
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("app.css missing responsive remote rule %q", want)
+		}
+	}
+}

@@ -534,15 +534,25 @@ a:focus-visible {
 /* ---------------- Right Tactile Remote Dock ---------------- */
 
 .remote-dock {
-  width: 304px;
-  flex: 0 0 304px;
+  /* The remote must fit the window instead of scrolling: every vertical measure below
+     is tied to viewport height, so a shorter window shrinks the pad rather than
+     producing a scrollbar inside the dock. */
+  --remote-pad: clamp(8px, 1.2vh, 16px);
+  --remote-gap: clamp(6px, 1.2vh, 14px);
+  --remote-dpad: min(196px, 22vh);
+  --remote-pill-h: clamp(36px, 6.5vh, 54px);
+  --remote-rocker-h: clamp(30px, 5.5vh, 48px);
+
+  width: clamp(252px, 21vw, 304px);
+  flex: 0 0 clamp(252px, 21vw, 304px);
   display: flex;
   flex-direction: column;
+  min-height: 0;
   background: linear-gradient(180deg, #172238 0%, #11192b 100%);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
-  padding: 16px;
-  overflow-y: auto;
+  padding: var(--remote-pad);
+  overflow: hidden;
   box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
 }
 
@@ -555,7 +565,8 @@ body.remote-collapsed .remote-dock {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 14px;
+  margin-bottom: clamp(6px, 1vh, 14px);
+  flex: 0 0 auto;
 }
 
 .remote-title-group {
@@ -625,8 +636,10 @@ body.remote-collapsed .remote-dock {
 .remote-body {
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  flex: 1;
+  gap: var(--remote-gap);
+  flex: 1 1 auto;
+  min-height: 0;
+  justify-content: center;
 }
 
 .remote-btn {
@@ -665,12 +678,17 @@ body.remote-collapsed .remote-dock {
 
 .remote-pill {
   flex-direction: column;
-  gap: 4px;
-  padding: 8px 4px;
+  gap: 3px;
+  padding: 4px;
   border-radius: 12px;
-  font-size: 12px;
+  font-size: clamp(11px, 1.4vh, 12px);
   font-weight: 500;
-  min-height: 54px;
+  min-height: var(--remote-pill-h);
+}
+
+.remote-pill svg {
+  width: clamp(15px, 2vh, 18px);
+  height: clamp(15px, 2vh, 18px);
 }
 
 .remote-power {
@@ -690,13 +708,20 @@ body.remote-collapsed .remote-dock {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 4px 0;
+  padding: clamp(0px, 0.6vh, 4px) 0;
+  /* The pad takes whatever height is left after the fixed rows, so the dock never
+     overflows: on a short window the ring shrinks instead of pushing content out. */
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 .dpad-ring {
   position: relative;
-  width: 196px;
-  height: 196px;
+  /* Square and never taller than the space the shell actually has. */
+  height: 100%;
+  max-height: var(--remote-dpad);
+  max-width: 100%;
+  aspect-ratio: 1 / 1;
   border-radius: 50%;
   background: radial-gradient(circle at 50% 35%, #202f4d 0%, #131d32 72%);
   border: 1px solid var(--border-strong);
@@ -705,12 +730,20 @@ body.remote-collapsed .remote-dock {
 
 .dpad-btn {
   position: absolute;
-  width: 52px;
-  height: 52px;
+  width: 26%;
+  height: 26%;
+  min-width: 0;
+  min-height: 0;
   border-radius: 50%;
   background: transparent;
   border-color: transparent;
   color: #cbd5e1;
+}
+
+/* Icons follow the button size so they never spill out of a shrunk pad. */
+.dpad-btn svg {
+  width: 38%;
+  height: 38%;
 }
 
 .dpad-btn:hover:not(:disabled) {
@@ -720,7 +753,7 @@ body.remote-collapsed .remote-dock {
 }
 
 .dpad-up {
-  top: 6px;
+  top: 3%;
   left: 50%;
   transform: translateX(-50%);
 }
@@ -730,7 +763,7 @@ body.remote-collapsed .remote-dock {
 }
 
 .dpad-down {
-  bottom: 6px;
+  bottom: 3%;
   left: 50%;
   transform: translateX(-50%);
 }
@@ -740,7 +773,7 @@ body.remote-collapsed .remote-dock {
 }
 
 .dpad-left {
-  left: 6px;
+  left: 3%;
   top: 50%;
   transform: translateY(-50%);
 }
@@ -750,7 +783,7 @@ body.remote-collapsed .remote-dock {
 }
 
 .dpad-right {
-  right: 6px;
+  right: 3%;
   top: 50%;
   transform: translateY(-50%);
 }
@@ -764,12 +797,14 @@ body.remote-collapsed .remote-dock {
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
-  width: 72px;
-  height: 72px;
+  width: 37%;
+  height: 37%;
+  min-width: 0;
+  min-height: 0;
   border-radius: 50%;
   background: linear-gradient(145deg, #2b3f66, #1b2a46);
   border: 1px solid rgba(148, 163, 184, 0.34);
-  font-size: 13px;
+  font-size: clamp(11px, 1.6vh, 13px);
   font-weight: 600;
   color: #ffffff;
   box-shadow: 0 6px 16px rgba(0, 0, 0, 0.38);
@@ -789,23 +824,24 @@ body.remote-collapsed .remote-dock {
 .rocker-pair {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+  gap: clamp(8px, 1.2vh, 12px);
+  flex: 0 0 auto;
 }
 
 .rocker-column {
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 6px;
+  padding: clamp(3px, 0.5vh, 6px);
   border-radius: 26px;
   background: rgba(15, 23, 42, 0.72);
   border: 1px solid var(--border);
-  gap: 4px;
+  gap: clamp(2px, 0.4vh, 4px);
 }
 
 .rocker-btn {
   width: 100%;
-  min-height: 48px;
+  min-height: var(--remote-rocker-h);
   border-radius: 20px;
   border-color: transparent;
   background: transparent;
@@ -817,14 +853,16 @@ body.remote-collapsed .remote-dock {
 }
 
 .rocker-caption {
-  font-size: 11.5px;
+  font-size: clamp(10px, 1.3vh, 11.5px);
+  line-height: 1.2;
   font-weight: 600;
   color: var(--text-muted);
   user-select: none;
-  padding: 2px 0;
+  padding: 1px 0;
 }
 
 .remote-feedback {
+  flex: 0 0 auto;
   padding: 8px 10px;
   border-radius: var(--radius-sm);
   font-size: 12px;
@@ -835,6 +873,7 @@ body.remote-collapsed .remote-dock {
 }
 
 .remote-error {
+  flex: 0 0 auto;
   padding: 10px 12px;
   border-radius: var(--radius-sm);
   font-size: 12px;
@@ -1569,12 +1608,20 @@ body.theater-mode.remote-drawer-open .remote-dock {
     font-size: 12px;
   }
 
-  /* Inline full-width tactile remote directly under the video */
+  /* Inline full-width tactile remote directly under the video. The page scrolls as a
+     whole here, so the dock keeps fixed comfortable sizes instead of viewport-based
+     ones (a phone in portrait is tall, and shrinking the pad would hurt reachability). */
   .remote-dock {
+    --remote-pad: 12px 14px 16px;
+    --remote-gap: 10px;
+    --remote-dpad: 180px;
+    --remote-pill-h: 48px;
+    --remote-rocker-h: 48px;
+
     width: 100%;
     flex: none;
     display: flex;
-    padding: 12px 14px 16px;
+    padding: var(--remote-pad);
     border-radius: var(--radius-md);
     overflow: visible;
   }
@@ -1588,33 +1635,24 @@ body.theater-mode.remote-drawer-open .remote-dock {
   }
 
   .remote-body {
-    gap: 10px;
+    gap: var(--remote-gap);
   }
 
   .remote-pill {
-    min-height: 48px;
     padding: 6px 4px;
     flex-direction: row;
     gap: 6px;
   }
 
+  /* The dock is not height-constrained here (the page scrolls), so the flexible
+     pad rule would collapse to zero; use an explicit square instead. */
   .dpad-shell {
+    flex: 0 0 auto;
     padding: 2px 0;
   }
 
   .dpad-ring {
-    width: 180px;
-    height: 180px;
-  }
-
-  .dpad-btn {
-    width: 48px;
-    height: 48px;
-  }
-
-  .dpad-ok {
-    width: 66px;
-    height: 66px;
+    height: var(--remote-dpad);
   }
 
   .rocker-pair {
@@ -1630,7 +1668,7 @@ body.theater-mode.remote-drawer-open .remote-dock {
 
   .rocker-btn {
     width: 48px;
-    min-height: 48px;
+    min-height: var(--remote-rocker-h);
     border-radius: 10px;
   }
 
@@ -1706,8 +1744,10 @@ body.theater-mode.remote-drawer-open .remote-dock {
   }
 }
 
-/* Mobile Landscape (phones rotated horizontally): side-by-side cinema + compact remote */
-@media (max-height: 540px) and (orientation: landscape) {
+/* Mobile Landscape (phones rotated horizontally): side-by-side cinema + compact remote.
+   Gated on width as well: a short desktop window (e.g. 1280x650) should keep the normal
+   remote with its header and captions instead of the phone layout. */
+@media (max-height: 540px) and (orientation: landscape) and (max-width: 900px) {
   .app-shell {
     height: 100dvh;
     overflow: hidden;
@@ -1740,21 +1780,63 @@ body.theater-mode.remote-drawer-open .remote-dock {
   }
 
   .remote-dock {
-    width: 248px;
-    flex: 0 0 248px;
-    overflow-y: auto;
-    padding: 10px;
+    --remote-pad: 6px;
+    --remote-gap: 4px;
+    --remote-dpad: 156px;
+    --remote-pill-h: clamp(28px, 8vh, 44px);
+    --remote-rocker-h: clamp(24px, 7vh, 44px);
+
+    width: clamp(200px, 27vw, 248px);
+    flex: 0 0 clamp(200px, 27vw, 248px);
+    overflow: hidden;
+    padding: var(--remote-pad);
+  }
+
+  .remote-header {
+    display: none;
+  }
+
+  .remote-body {
+    justify-content: flex-start;
+  }
+
+  .rocker-caption {
+    display: none;
+  }
+
+  .rocker-column {
+    padding: 2px;
+    gap: 2px;
+  }
+
+  /* A phone in landscape leaves ~150px for the whole remote, so every row is
+     pinned to a compact height and the pad takes whatever remains. No scrollbar. */
+  .remote-pill {
+    min-height: 30px;
+    padding: 2px;
+  }
+
+  .remote-pill svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  .rocker-btn {
+    min-height: 26px;
+  }
+
+  /* No minimum: the pad always takes the space left, so this layout never shows a
+     scrollbar (the requirement). Real phones leave far more height than the extreme
+     viewports this was measured at. */
+  .dpad-shell {
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: 0;
   }
 
   .dpad-ring {
-    width: 156px;
-    height: 156px;
-  }
-
-  .dpad-ok {
-    width: 56px;
-    height: 56px;
-    font-size: 12px;
+    height: 100%;
+    max-height: var(--remote-dpad);
   }
 }
 
