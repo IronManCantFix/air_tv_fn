@@ -168,3 +168,44 @@ func TestMethodNotAllowed(t *testing.T) {
 		t.Errorf("HEAD /: expected empty body, got %d bytes", headRec.Body.Len())
 	}
 }
+
+func TestAssetsAreRevalidated(t *testing.T) {
+	h := Handler()
+
+	// A cached stale app.js would omit X-AirTV-Client and start failing with 403
+	// after an update, so every asset must force revalidation.
+	for _, path := range []string{"/", "/app.css", "/app.js", "/state.mjs", "/hlsplayer.mjs"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status = %d, want 200", path, rec.Code)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
+			t.Errorf("GET %s: Cache-Control = %q, want no-cache", path, got)
+		}
+	}
+}
+
+func TestPageSendsClientHeaderOnWrites(t *testing.T) {
+	// The API accepts a custom header as same-origin proof when the gateway rewrites
+	// Host. If the page stopped sending it, LAN writes would 403 again.
+	data, err := assets.ReadFile("app.js")
+	if err != nil {
+		t.Fatalf("read app.js: %v", err)
+	}
+	src := string(data)
+	if !strings.Contains(src, "X-AirTV-Client") {
+		t.Fatal("app.js must send the X-AirTV-Client header")
+	}
+	for _, call := range []string{
+		"headers: {\n        ...CLIENT_HEADER,", // WHEP POST
+		"headers: CLIENT_HEADER,",               // WHEP DELETE
+		"...CLIENT_HEADER,",                     // apiRequest
+	} {
+		if !strings.Contains(src, call) {
+			t.Errorf("app.js missing header wiring %q", call)
+		}
+	}
+}

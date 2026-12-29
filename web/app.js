@@ -6,6 +6,7 @@ import {
   remoteErrorMessage,
 } from "./state.mjs";
 import { MSEHLSPlayer, isMSEHLSSupported } from "./hlsplayer.mjs";
+import { shouldRetryWebRTC, preferredTransport } from "./state.mjs";
 
 // Marks requests made by this page. A cross-site page cannot set a custom header
 // without a CORS preflight, so the backend accepts writes carrying it even when the
@@ -15,6 +16,7 @@ const CLIENT_HEADER = { "X-AirTV-Client": "web" };
 const POLL_INTERVAL_MS = 2000;
 const ICE_GATHER_TIMEOUT_MS = 1500;
 const WEBRTC_START_TIMEOUT_MS = 8000;
+// How long a WebRTC failure suppresses further attempts before trying again.
 const HLS_START_TIMEOUT_MS = 25000;
 const FEEDBACK_TIMEOUT_MS = 3200;
 const WIDE_BREAKPOINT_PX = 1024;
@@ -182,6 +184,7 @@ const appState = {
   pendingMode: "", // webrtc | hls while waiting for the first decoded frame
   playerDetail: "",
   webrtcIssue: "", // non-empty once WebRTC media failed on this page; next attempts use HLS
+  webrtcIssueAt: 0, // timestamp of that failure, so the page retries WebRTC after a while
   hlsPlayer: null,
 
   logsTimer: null,
@@ -471,7 +474,7 @@ function fallbackToHLS(gen, reason, hlsUrl) {
   if (gen !== appState.playerGeneration) return;
   webLog("warn", `WebRTC 未出图，回退 HLS：${reason}`);
   teardownPlayer(false);
-  appState.webrtcIssue = reason;
+  noteWebRTCIssue(reason);
   startHLS(appState.playerGeneration, hlsUrl);
 }
 
@@ -489,9 +492,20 @@ function playerUrls() {
 }
 
 // manual=true (refresh buttons) retries WebRTC even if it failed earlier in this page.
+function noteWebRTCIssue(reason) {
+  appState.webrtcIssue = reason;
+  appState.webrtcIssueAt = Date.now();
+}
+
 function connectPlayer(manual = false) {
-  if (manual) {
+  // A failure describes the current network path, not the page: after a while (or on
+  // a manual refresh) try WebRTC again so moving back onto the LAN restores low latency.
+  if (shouldRetryWebRTC(appState.webrtcIssue, appState.webrtcIssueAt)) {
     appState.webrtcIssue = "";
+    appState.webrtcIssueAt = 0;
+    appState.playerReconnectAttempt = 0;
+  }
+  if (manual) {
     appState.playerReconnectAttempt = 0;
   }
   teardownPlayer(false);
@@ -501,12 +515,13 @@ function connectPlayer(manual = false) {
   const { whepUrl, hlsUrl } = playerUrls();
 
   if (typeof window.RTCPeerConnection !== "function") {
-    appState.webrtcIssue = "当前浏览器不支持 WebRTC";
+    noteWebRTCIssue("当前浏览器不支持 WebRTC");
+    appState.webrtcIssueAt = Number.MAX_SAFE_INTEGER; // never retried: a capability, not a network path
     startHLS(gen, hlsUrl);
     return;
   }
-  if (appState.webrtcIssue) {
-    // WebRTC media already proved unreachable from this network; go straight to HLS.
+  if (preferredTransport(appState.webrtcIssue, appState.webrtcIssueAt) === "hls") {
+    // WebRTC media recently proved unreachable on this network; go straight to HLS.
     startHLS(gen, hlsUrl);
     return;
   }

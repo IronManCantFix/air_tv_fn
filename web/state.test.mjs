@@ -6,6 +6,8 @@ import {
   remoteAvailability,
   formatCapture,
   remoteErrorMessage,
+  shouldRetryWebRTC,
+  preferredTransport,
 } from "./state.mjs";
 
 test("TestStatusLabel", () => {
@@ -77,4 +79,45 @@ test("TestRemoteErrorMessage", () => {
   assert.match(remoteErrorMessage("ha_error"), /Home Assistant 返回错误/);
   assert.equal(remoteErrorMessage("unexpected_code", "自定义错误"), "自定义错误");
   assert.equal(remoteErrorMessage("unexpected_code"), "Home Assistant 返回错误");
+});
+
+test("TestShouldRetryWebRTC", () => {
+  const now = 1_000_000;
+
+  // No recorded failure: nothing to retry, WebRTC is tried normally.
+  assert.equal(shouldRetryWebRTC("", 0, now), false);
+
+  // A fresh failure keeps suppressing WebRTC.
+  assert.equal(shouldRetryWebRTC("UDP 不可达", now - 1000, now), false);
+
+  // Once the failure is old enough, WebRTC is worth another attempt.
+  assert.equal(shouldRetryWebRTC("UDP 不可达", now - 60_000, now), true);
+
+  // A browser without RTCPeerConnection is a capability limit, never retried.
+  assert.equal(
+    shouldRetryWebRTC("当前浏览器不支持 WebRTC", Number.MAX_SAFE_INTEGER, now),
+    false
+  );
+});
+
+test("TestPreferredTransport", () => {
+  const now = 1_000_000;
+
+  // First attempt always tries WebRTC.
+  assert.equal(preferredTransport("", 0, false, now), "webrtc");
+
+  // Recent failure falls back to HLS without waiting.
+  assert.equal(preferredTransport("UDP 不可达", now - 5000, false, now), "hls");
+
+  // Stale failure retries WebRTC (e.g. user moved back onto the LAN).
+  assert.equal(preferredTransport("UDP 不可达", now - 90_000, false, now), "webrtc");
+
+  // Manual refresh always retries WebRTC, even right after a failure.
+  assert.equal(preferredTransport("UDP 不可达", now - 1000, true, now), "webrtc");
+
+  // Unsupported browser stays on HLS even on manual refresh.
+  assert.equal(
+    preferredTransport("当前浏览器不支持 WebRTC", Number.MAX_SAFE_INTEGER, true, now),
+    "hls"
+  );
 });

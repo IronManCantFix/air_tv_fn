@@ -108,3 +108,48 @@ export function remoteErrorMessage(code, fallback) {
   }
   return REMOTE_ERROR_MESSAGES.ha_error;
 }
+
+// A WebRTC failure describes the current network path, not the page. After a while
+// (or on a manual refresh) it is worth trying WebRTC again: moving from an external
+// connection back onto the LAN can restore the direct UDP media path, which is much
+// lower latency than the HLS fallback.
+export const WEBRTC_RETRY_AFTER_MS = 60000;
+
+/**
+ * Decides whether a remembered WebRTC failure should stop suppressing attempts.
+ * `issueAt` of Number.MAX_SAFE_INTEGER marks a permanent capability problem
+ * (browser has no RTCPeerConnection) that must never be retried.
+ */
+export function shouldRetryWebRTC(issue, issueAt, now = Date.now(), retryAfterMs = WEBRTC_RETRY_AFTER_MS) {
+  if (!issue) {
+    return false;
+  }
+  if (!Number.isFinite(issueAt)) {
+    return true;
+  }
+  if (issueAt === Number.MAX_SAFE_INTEGER) {
+    return false;
+  }
+  return now - issueAt >= retryAfterMs;
+}
+
+/**
+ * Decides which transport to try first for a new playback attempt.
+ * Returns "hls" only while a recent WebRTC failure should suppress it.
+ */
+export function preferredTransport(issue, issueAt, manual = false, now = Date.now(), retryAfterMs = WEBRTC_RETRY_AFTER_MS) {
+  // A browser that cannot do WebRTC never can, so manual refresh does not change it.
+  if (issue && issueAt === Number.MAX_SAFE_INTEGER) {
+    return "hls";
+  }
+  if (manual) {
+    return "webrtc";
+  }
+  if (shouldRetryWebRTC(issue, issueAt, now, retryAfterMs)) {
+    return "webrtc";
+  }
+  if (issue) {
+    return "hls";
+  }
+  return "webrtc";
+}

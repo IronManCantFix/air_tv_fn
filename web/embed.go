@@ -29,6 +29,11 @@ func Handler() http.Handler {
 		h.Set("Content-Security-Policy", contentSecurityPolicy)
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
+		// Embedded assets carry a zero ModTime, so without an explicit policy browsers
+		// may heuristically cache an old app.js. A stale page would then miss the
+		// X-AirTV-Client header the API expects and start failing with 403 after an
+		// update, so require revalidation on every load.
+		h.Set("Cache-Control", "no-cache")
 
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			h.Set("Allow", "GET, HEAD")
