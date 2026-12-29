@@ -121,8 +121,13 @@ jobs:
           tar -czf dist/airtv-linux-amd64.tar.gz -C build airtv
           (
             cd dist
-            # Plain file names: the app matches its package by exact name.
-            sha256sum ./*.fpk airtv-linux-amd64.tar.gz > SHA256SUMS.txt
+            # Plain file names only: the app matches its package by exact name.
+            : > SHA256SUMS.txt
+            for f in *.fpk airtv-linux-amd64.tar.gz; do
+              if [ -f "$f" ]; then
+                sha256sum "$f" >> SHA256SUMS.txt
+              fi
+            done
           )
           printf 'Self-update assets:\n'
           ls -lh dist/airtv-linux-amd64.tar.gz dist/SHA256SUMS.txt
@@ -251,8 +256,13 @@ jobs:
           tar -czf dist/airtv-linux-amd64.tar.gz -C build airtv
           (
             cd dist
-            # Plain file names: the app matches its package by exact name.
-            sha256sum ./*.fpk airtv-linux-amd64.tar.gz > SHA256SUMS.txt
+            # Plain file names only: the app matches its package by exact name.
+            : > SHA256SUMS.txt
+            for f in *.fpk airtv-linux-amd64.tar.gz; do
+              if [ -f "$f" ]; then
+                sha256sum "$f" >> SHA256SUMS.txt
+              fi
+            done
           )
           cat dist/SHA256SUMS.txt
 
