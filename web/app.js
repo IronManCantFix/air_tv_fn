@@ -153,6 +153,8 @@ const dom = {
 
   logsModal: document.getElementById("logs-modal"),
   btnOpenLogs: document.getElementById("btn-open-logs"),
+  btnTopbarMore: document.getElementById("btn-topbar-more"),
+  topbarSecondary: document.getElementById("topbar-secondary"),
   btnCloseLogs: document.getElementById("btn-close-logs"),
   btnCopyLogs: document.getElementById("btn-copy-logs"),
   btnRefreshLogs: document.getElementById("btn-refresh-logs"),
@@ -1518,6 +1520,22 @@ async function loadScreenshots() {
   }
 }
 
+/* ---------------- Top Bar Overflow Menu (phones) ---------------- */
+
+function setTopbarMenuOpen(open) {
+  if (!dom.topbarSecondary) {
+    return;
+  }
+  dom.topbarSecondary.classList.toggle("is-open", open);
+  if (dom.btnTopbarMore) {
+    dom.btnTopbarMore.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+}
+
+function topbarMenuIsOpen() {
+  return Boolean(dom.topbarSecondary && dom.topbarSecondary.classList.contains("is-open"));
+}
+
 /* ---------------- Remote Dock / Drawer, Theater & Fullscreen ---------------- */
 
 function isInlineRemoteLayout() {
@@ -1827,6 +1845,34 @@ async function pollLogsForErrors() {
 /* ---------------- Event Binding & Init ---------------- */
 
 function bindEvents() {
+  if (dom.btnTopbarMore) {
+    dom.btnTopbarMore.addEventListener("click", (event) => {
+      event.stopPropagation();
+      setTopbarMenuOpen(!topbarMenuIsOpen());
+    });
+  }
+  // Any action chosen from the menu closes it.
+  if (dom.topbarSecondary) {
+    dom.topbarSecondary.addEventListener("click", (event) => {
+      if (event.target.closest(".btn")) {
+        setTopbarMenuOpen(false);
+      }
+    });
+  }
+  // Tapping anywhere else, or pressing Escape, dismisses the menu.
+  document.addEventListener("click", (event) => {
+    if (!topbarMenuIsOpen()) {
+      return;
+    }
+    if (dom.btnTopbarMore && dom.btnTopbarMore.contains(event.target)) {
+      return;
+    }
+    if (dom.topbarSecondary && dom.topbarSecondary.contains(event.target)) {
+      return;
+    }
+    setTopbarMenuOpen(false);
+  });
+
   dom.btnDeviceConnect.addEventListener("click", handleDeviceConnect);
   dom.btnDeviceDisconnect.addEventListener("click", handleDeviceDisconnect);
   dom.btnRefreshPlayer.addEventListener("click", () => connectPlayer(true));
@@ -1930,7 +1976,9 @@ function bindEvents() {
 
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
-    if (!dom.settingsModal.hidden) {
+    if (topbarMenuIsOpen()) {
+      setTopbarMenuOpen(false);
+    } else if (!dom.settingsModal.hidden) {
       closeSettingsModal();
     } else if (!dom.logsModal.hidden) {
       closeLogsModal();

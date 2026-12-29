@@ -220,6 +220,16 @@ a:focus-visible {
   flex-shrink: 0;
 }
 
+/* Desktop: the wrapper must not affect layout, so the buttons stay in one row. */
+.topbar-secondary {
+  display: contents;
+}
+
+/* Two classes so the generic `.btn { display: inline-flex }` below cannot win. */
+.topbar-actions .btn-topbar-more {
+  display: none;
+}
+
 /* ---------------- Buttons ---------------- */
 
 .btn {
@@ -1556,20 +1566,22 @@ body.theater-mode.remote-drawer-open .remote-dock {
     position: sticky;
     top: 0;
     height: auto;
-    min-height: 50px;
+    min-height: 44px;
     flex: none;
-    padding: calc(6px + env(safe-area-inset-top, 0px)) 12px 6px;
-    gap: 8px;
+    padding: calc(3px + env(safe-area-inset-top, 0px)) 10px 3px;
+    gap: 6px;
   }
 
   .brand-mark {
-    width: 28px;
-    height: 28px;
-    border-radius: 8px;
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
   }
 
+  /* The wordmark is the first thing to go when width is scarce: the mark plus the
+     status badge already identifies the app and its state. */
   .brand-name {
-    font-size: 14px;
+    display: none;
   }
 
   .meta-pill {
@@ -1578,11 +1590,12 @@ body.theater-mode.remote-drawer-open .remote-dock {
 
   .topbar-actions {
     gap: 6px;
+    position: relative;
   }
 
   .topbar-actions .btn {
-    height: 36px;
-    min-width: 36px;
+    height: 34px;
+    min-width: 34px;
     padding: 0 9px;
   }
 
@@ -1590,12 +1603,61 @@ body.theater-mode.remote-drawer-open .remote-dock {
     display: none;
   }
 
+  /* Phones: five icon buttons do not fit next to the status, so the four secondary
+     ones fold into a menu opened by 更多. */
+  .topbar-actions .btn-topbar-more {
+    display: inline-flex;
+  }
+
+  .topbar-secondary {
+    display: none;
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 30;
+    min-width: 168px;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+    padding: 6px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+  }
+
+  .topbar-secondary.is-open {
+    display: flex;
+  }
+
+  .topbar-secondary .btn {
+    height: 40px;
+    justify-content: flex-start;
+    gap: 10px;
+    padding: 0 12px;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    border-color: transparent;
+    color: var(--text);
+    font-size: 13.5px;
+  }
+
+  .topbar-secondary .btn:hover:not(:disabled),
+  .topbar-secondary .btn:focus-visible {
+    background: var(--surface-hover);
+  }
+
+  /* Labels are hidden globally on phones; inside the menu they are needed. */
+  .topbar-secondary .btn-text {
+    display: inline;
+  }
+
   .workspace {
     flex-direction: column;
     align-items: stretch;
     justify-content: flex-start;
-    padding: 10px 10px 18px;
-    gap: 12px;
+    padding: 8px 8px 14px;
+    gap: 10px;
     overflow: visible;
   }
 
@@ -1690,11 +1752,14 @@ body.theater-mode.remote-drawer-open .remote-dock {
      whole here, so the dock keeps fixed comfortable sizes instead of viewport-based
      ones (a phone in portrait is tall, and shrinking the pad would hurt reachability). */
   .remote-dock {
-    --remote-pad: 12px 14px 16px;
-    --remote-gap: 10px;
-    --remote-dpad: 180px;
-    --remote-pill-h: 48px;
-    --remote-rocker-h: 48px;
+    /* Phones: keep the remote usable but compact so the picture keeps most of the
+       screen. The pad stays the largest element because it is the one control that
+       needs a thumb-sized target. */
+    --remote-pad: 10px 12px 12px;
+    --remote-gap: 8px;
+    --remote-dpad: 138px;
+    --remote-pill-h: 42px;
+    --remote-rocker-h: 42px;
 
     width: 100%;
     flex: none;
@@ -1709,11 +1774,55 @@ body.theater-mode.remote-drawer-open .remote-dock {
   }
 
   .remote-header {
-    margin-bottom: 10px;
+    margin-bottom: 6px;
   }
 
+  .remote-title {
+    font-size: 13.5px;
+  }
+
+  /* "红外 · 无状态" is explanatory, not actionable: drop it on phones. */
+  .remote-tag {
+    display: none;
+  }
+
+  .remote-header .icon-close-btn {
+    width: 30px;
+    height: 30px;
+  }
+
+  /* Phones: two-column remote. The D-pad and the rockers sit side by side so the
+     dock does not need a full-height stack; this is the main space saving (the dock
+     used to take over half the screen). */
   .remote-body {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas:
+      "top top"
+      "dpad rockers"
+      "nav nav";
+    align-items: center;
     gap: var(--remote-gap);
+  }
+
+  .remote-top-row {
+    grid-area: top;
+  }
+
+  /* Back / home / menu share their own row; giving them the same grid area as the
+     power row overlapped the two groups. */
+  .remote-nav-row {
+    grid-area: nav;
+  }
+
+  .dpad-shell {
+    grid-area: dpad;
+  }
+
+  .rocker-pair {
+    grid-area: rockers;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
   }
 
   .remote-pill {
@@ -1874,12 +1983,30 @@ body.theater-mode.remote-drawer-open .remote-dock {
     display: none;
   }
 
+  /* A short landscape window also matches the portrait rules above, so reset the
+     two-column grid here: this layout is a single vertical stack whose pad takes
+     whatever height is left. */
   .remote-body {
+    display: flex;
+    flex-direction: column;
     justify-content: flex-start;
+    grid-template-columns: none;
+    grid-template-areas: none;
   }
 
   .rocker-caption {
     display: none;
+  }
+
+  /* Two rocker rows keep the landscape dock short; a vertical stack of pads would
+     eat the height the D-pad needs. */
+  .rocker-pair {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .rocker-column {
+    flex-direction: row;
+    justify-content: space-between;
   }
 
   .rocker-column {
@@ -1916,6 +2043,7 @@ body.theater-mode.remote-drawer-open .remote-dock {
     height: 100%;
     max-height: var(--remote-dpad);
   }
+
 }
 
 @media (prefers-reduced-motion: reduce) {

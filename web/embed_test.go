@@ -331,3 +331,93 @@ func TestDeviceConnectControlsPresent(t *testing.T) {
 		}
 	}
 }
+
+// TestMobileTopbarCollapsesSecondaryActions guards the phone layout requirement:
+// the five top-bar buttons did not fit next to the status, so the secondary ones
+// must live in a menu behind a 更多 button while the primary ones stay visible.
+func TestMobileTopbarCollapsesSecondaryActions(t *testing.T) {
+	index, err := assets.ReadFile("index.html")
+	if err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	html := string(index)
+	if !strings.Contains(html, `id="topbar-secondary"`) {
+		t.Fatal("index.html must wrap the secondary actions in #topbar-secondary")
+	}
+	if !strings.Contains(html, `id="btn-topbar-more"`) {
+		t.Fatal("index.html must provide the 更多 toggle")
+	}
+	// The remote toggle is a primary action: it must sit outside the collapsible
+	// group, i.e. after the wrapper's closing tag.
+	groupStart := strings.Index(html, `id="topbar-secondary"`)
+	groupEnd := strings.Index(html[groupStart:], `</div>`)
+	remoteIdx := strings.Index(html, `id="btn-remote-drawer"`)
+	if groupStart < 0 || groupEnd < 0 || remoteIdx < 0 {
+		t.Fatal("expected topbar-secondary, its closing tag and btn-remote-drawer")
+	}
+	if remoteIdx < groupStart+groupEnd {
+		t.Error("the remote toggle must not be inside the collapsible secondary group")
+	}
+	// The screenshot/menu actions belong inside it.
+	for _, id := range []string{`id="btn-take-screenshot"`, `id="btn-open-screenshots"`, `id="btn-open-logs"`} {
+		idx := strings.Index(html, id)
+		if idx < 0 || idx > groupStart+groupEnd {
+			t.Errorf("%s must stay inside the collapsible group", id)
+		}
+	}
+
+	css, err := assets.ReadFile("app.css")
+	if err != nil {
+		t.Fatalf("read app.css: %v", err)
+	}
+	styles := string(css)
+
+	// Desktop keeps the buttons inline; the wrapper must be layout-transparent.
+	if !strings.Contains(styles, ".topbar-secondary {\n  display: contents;") {
+		t.Error("desktop must lay the secondary actions out inline (display: contents)")
+	}
+	// The 更多 button is hidden on desktop with enough specificity to beat `.btn`.
+	if !strings.Contains(styles, ".topbar-actions .btn-topbar-more {\n  display: none;") {
+		t.Error("the 更多 button must be hidden on desktop with a specific selector")
+	}
+	// Phones show the menu as a dropdown.
+	for _, want := range []string{
+		".topbar-actions .btn-topbar-more {\n    display: inline-flex;",
+		".topbar-secondary.is-open {\n    display: flex;",
+	} {
+		if !strings.Contains(styles, want) {
+			t.Errorf("app.css missing mobile menu rule %q", want)
+		}
+	}
+}
+
+// TestMobileRemoteIsCompact guards the second phone requirement: the remote took
+// more than half the screen, so it now lays out in two columns with a smaller pad.
+func TestMobileRemoteIsCompact(t *testing.T) {
+	data, err := assets.ReadFile("app.css")
+	if err != nil {
+		t.Fatalf("read app.css: %v", err)
+	}
+	css := string(data)
+
+	for _, want := range []string{
+		// Two-column grid: top row, then D-pad beside the rockers, then nav row.
+		`"top top"`,
+		`"dpad rockers"`,
+		`"nav nav"`,
+		// The back/home/menu group needs its own area; sharing "top" overlapped them.
+		".remote-nav-row {\n    grid-area: nav;",
+		// Smaller pad than the previous 180px.
+		"--remote-dpad: 138px;",
+	} {
+		if !strings.Contains(css, want) {
+			t.Errorf("app.css missing compact mobile remote rule %q", want)
+		}
+	}
+
+	// The landscape block must reset the grid, otherwise the portrait two-column
+	// rules leak into a short landscape window and the pad collapses.
+	if !strings.Contains(css, "display: flex;\n    flex-direction: column;\n    justify-content: flex-start;\n    grid-template-columns: none;") {
+		t.Error("the landscape block must reset the portrait grid layout")
+	}
+}
