@@ -43,6 +43,7 @@ type runtimeBackend interface {
 	pipeline.Backend
 	WHEPProxy() http.Handler
 	HLSProxy() http.Handler
+	StreamReady() bool
 	TestDevice(ctx context.Context, ip string, port int) (adb.State, error)
 	TakeScreenshot(ctx context.Context, cfg config.Config) ([]byte, error)
 	Close(ctx context.Context) error
@@ -205,7 +206,9 @@ func Run(ctx context.Context, p Paths, opts RunOptions) error {
 					Attempt:      snap.Attempt,
 				},
 				Stream: api.StreamStatus{
-					Ready: snap.Phase == pipeline.PhaseStreaming && backend.WHEPProxy() != nil,
+					// Ready means MediaMTX really serves the path, not merely that the
+					// process started; until then WHEP/HLS would answer 404.
+					Ready: snap.Phase == pipeline.PhaseStreaming && backend.StreamReady(),
 					Path:  MediaMTXStreamPath,
 				},
 				LastError: snap.LastError,

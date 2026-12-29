@@ -27,6 +27,12 @@ import (
 const (
 	defaultBasePrefix = "/app/airtv"
 	prefixHeader      = "X-AirTV-Prefix"
+	// clientHeader marks requests made by the AIR_TV page itself. A cross-site page
+	// cannot add a custom header without a CORS preflight, which this server never
+	// approves, so its presence proves the write came from our own origin even when
+	// a gateway has rewritten Host and stripped Sec-Fetch-Site.
+	clientHeader      = "X-AirTV-Client"
+	clientHeaderValue = "web"
 	defaultWebRTCURL  = "./stream/whep"
 	defaultHLSURL     = "./stream/hls/index.m3u8"
 	maxJSONBodyBytes  = 64 << 10  // 64 KiB for JSON API payloads
@@ -193,10 +199,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if !isSameOriginRequest(origin, req) {
 				if s.deps.LogBuffer != nil {
 					s.deps.LogBuffer.Add("warn", "api", fmt.Sprintf(
-						"拒绝跨源写请求 method=%s path=%s origin=%q host=%q xfh=%q xfp=%q sec-fetch-site=%q",
+						"拒绝跨源写请求 method=%s path=%s origin=%q host=%q xfh=%q xfp=%q sec-fetch-site=%q client=%q",
 						req.Method, req.URL.Path, origin, req.Host,
 						req.Header.Get("X-Forwarded-Host"), req.Header.Get("X-Forwarded-Port"),
-						req.Header.Get("Sec-Fetch-Site"),
+						req.Header.Get("Sec-Fetch-Site"), req.Header.Get(clientHeader),
 					))
 				}
 				writeError(w, http.StatusForbidden, "forbidden_origin", "拒绝跨源请求")
@@ -1179,10 +1185,14 @@ func isSameOriginRequest(origin string, r *http.Request) bool {
 
 	// Fetch Metadata: browsers set Sec-Fetch-Site themselves and page scripts cannot
 	// override it, so "same-origin" is a trustworthy signal that the request came
-	// from a page on this very origin. That still holds when the fnOS gateway rewrites
-	// Host / X-Forwarded-Host (which it does for LAN-IP access), so cross-origin
-	// writes stay rejected while genuine same-origin writes no longer 403.
-	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "same-origin")
+	// from a page on this very origin. Some gateways strip it, hence the next check.
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "same-origin") {
+		return true
+	}
+
+	// Custom request header from our own page. Cross-site scripts cannot set it
+	// without triggering a CORS preflight, which this server does not allow.
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get(clientHeader)), clientHeaderValue)
 }
 
 // sameOriginHostCandidates lists every host spelling a reverse proxy may have left

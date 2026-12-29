@@ -125,6 +125,12 @@ func (f *fakeRuntimeBackend) WHEPProxy() http.Handler {
 	return f.whepHandler
 }
 
+func (f *fakeRuntimeBackend) StreamReady() bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.whepHandler != nil
+}
+
 func (f *fakeRuntimeBackend) HLSProxy() http.Handler {
 	f.mu.RLock()
 	defer f.mu.RUnlock()

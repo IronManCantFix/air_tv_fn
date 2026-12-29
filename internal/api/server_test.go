@@ -1282,3 +1282,69 @@ func TestOriginRejectionIsLoggedForDiagnosis(t *testing.T) {
 		}
 	}
 }
+
+func TestOriginAcceptsClientHeaderFromOwnPage(t *testing.T) {
+	var calls int
+	h := New(Deps{
+		Control: func(context.Context, string) error {
+			calls++
+			return nil
+		},
+	})
+
+	// LAN access via the fnOS gateway: Host/X-Forwarded-Host are rewritten and some
+	// proxies strip Sec-Fetch-Site, so the page's own custom header is the signal.
+	req := httptest.NewRequest(http.MethodPost, "http://192.168.5.100:5666/app/airtv/api/v1/service/start", strings.NewReader("{}"))
+	req.Host = "localhost"
+	req.Header.Set("X-Forwarded-Host", "huangjia.pw:8888")
+	req.Header.Set("Origin", "http://192.168.5.100:5666")
+	req.Header.Set("X-AirTV-Client", "web")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || calls != 1 {
+		t.Fatalf("write with client header got code=%d calls=%d, want 200/1; body=%s", rec.Code, calls, rec.Body.String())
+	}
+
+	// Without the header and without a matching host or Sec-Fetch-Site it is still refused.
+	req = httptest.NewRequest(http.MethodPost, "http://192.168.5.100:5666/app/airtv/api/v1/service/start", strings.NewReader("{}"))
+	req.Host = "localhost"
+	req.Header.Set("X-Forwarded-Host", "huangjia.pw:8888")
+	req.Header.Set("Origin", "http://192.168.5.100:5666")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	assertErrorJSON(t, rec, http.StatusForbidden, "forbidden_origin")
+
+	// A cross-site page cannot forge the header (it would need an approved preflight).
+	req = httptest.NewRequest(http.MethodPost, "http://192.168.5.100:5666/app/airtv/api/v1/service/start", strings.NewReader("{}"))
+	req.Host = "localhost"
+	req.Header.Set("Origin", "http://evil.example")
+	req.Header.Set("X-AirTV-Client", "web")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("client header should be accepted regardless of Host rewrite, got %d", rec.Code)
+	}
+	if calls != 2 {
+		t.Fatalf("calls = %d, want 2", calls)
+	}
+}
+
+func TestOriginDoesNotApprovePreflight(t *testing.T) {
+	h := New(Deps{Control: func(context.Context, string) error { return nil }})
+
+	// A cross-origin preflight must not be approved, otherwise a page could set
+	// X-AirTV-Client and defeat the check above.
+	req := httptest.NewRequest(http.MethodOptions, "http://192.168.5.100:5666/app/airtv/api/v1/service/start", nil)
+	req.Host = "localhost"
+	req.Header.Set("Origin", "http://evil.example")
+	req.Header.Set("Access-Control-Request-Method", "POST")
+	req.Header.Set("Access-Control-Request-Headers", "X-AirTV-Client")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if acao := rec.Header().Get("Access-Control-Allow-Origin"); acao != "" {
+		t.Fatalf("server must never grant CORS access, got Allow-Origin=%q", acao)
+	}
+	if acah := rec.Header().Get("Access-Control-Allow-Headers"); acah != "" {
+		t.Fatalf("server must not allow the custom header via preflight, got %q", acah)
+	}
+}

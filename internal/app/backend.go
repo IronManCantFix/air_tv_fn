@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -43,6 +44,8 @@ const (
 	defaultIFrameInterval     = 2
 	defaultRepeatFrameAfterUs = int64(100_000)
 	mediamtxReadyTimeout      = 5 * time.Second
+	streamPublishTimeout      = 30 * time.Second
+	streamPublishPoll         = 150 * time.Millisecond
 	mediamtxReadyPoll         = 25 * time.Millisecond
 	cleanupTimeout            = 3 * time.Second
 	maxLogLineBytes           = 2048
@@ -73,6 +76,10 @@ type RealBackend struct {
 	mtxConfigPath string
 	whepProxy     http.Handler
 	hlsProxy      http.Handler
+	// streamLive flips to true once MediaMTX actually answers for the stream path.
+	// FFmpeg needs a moment to connect and announce, and until then MediaMTX answers
+	// 404 to WHEP/HLS; letting the UI connect early is what surfaced "WHEP 信令失败 404".
+	streamLive bool
 }
 
 var (
@@ -124,6 +131,14 @@ func (b *RealBackend) WHEPProxy() http.Handler {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return b.whepProxy
+}
+
+// StreamReady reports whether MediaMTX is actually serving the stream path. It is
+// false while the pipeline is starting even though WHEPProxy is already installed.
+func (b *RealBackend) StreamReady() bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.streamLive && b.whepProxy != nil
 }
 
 // HLSProxy returns the active same-origin HLS reverse proxy handler, or nil when not streaming.
@@ -448,7 +463,10 @@ func (b *RealBackend) StartStream(
 	b.ffmpegStdin = ffStdin
 	b.whepProxy = whepProxy
 	b.hlsProxy = hlsProxy
+	b.streamLive = false
 	b.mu.Unlock()
+
+	go b.waitStreamPublished(streamCtx, rtspPort, readUser, readPass)
 
 	var (
 		curW int
@@ -579,6 +597,7 @@ func (b *RealBackend) Stop(ctx context.Context) error {
 	b.localPort = 0
 	b.whepProxy = nil
 	b.hlsProxy = nil
+	b.streamLive = false
 	b.mu.Unlock()
 
 	if streamCancel != nil {
@@ -668,6 +687,60 @@ func (b *RealBackend) stopStreamResources() {
 	if mtxConfigPath != "" {
 		_ = os.Remove(mtxConfigPath)
 	}
+}
+
+// waitStreamPublished polls MediaMTX until the stream path is live, then marks the
+// backend ready. It gives up after streamPublishTimeout or when the stream context
+// ends; a stale-ready flag would only hide a genuine failure from the watchdog.
+func (b *RealBackend) waitStreamPublished(ctx context.Context, rtspPort int, user, pass string) {
+	addr := fmt.Sprintf("127.0.0.1:%d", rtspPort)
+	deadline := time.Now().Add(streamPublishTimeout)
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if rtspPathLive(ctx, addr, MediaMTXStreamPath, user, pass) {
+			b.mu.Lock()
+			b.streamLive = true
+			b.mu.Unlock()
+			return
+		}
+		if time.Now().After(deadline) {
+			b.log.Warn("stream path did not become live in time", "component", "stream", "timeout", streamPublishTimeout.String())
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(streamPublishPoll):
+		}
+	}
+}
+
+// rtspPathLive sends one RTSP DESCRIBE and reports whether MediaMTX answers 200,
+// which it only does once a publisher exists for that path (404 until then).
+func rtspPathLive(ctx context.Context, addr, path, user, pass string) bool {
+	dialer := net.Dialer{Timeout: 800 * time.Millisecond}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+
+	_ = conn.SetDeadline(time.Now().Add(800 * time.Millisecond))
+	auth := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+	request := fmt.Sprintf(
+		"DESCRIBE rtsp://%s/%s RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\nAuthorization: Basic %s\r\n\r\n",
+		addr, path, auth,
+	)
+	if _, err := conn.Write([]byte(request)); err != nil {
+		return false
+	}
+
+	buf := make([]byte, 128)
+	n, _ := conn.Read(buf)
+	return strings.HasPrefix(string(buf[:n]), "RTSP/1.0 200")
 }
 
 func allocateLoopbackPort() (int, error) {

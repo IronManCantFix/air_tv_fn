@@ -7,6 +7,11 @@ import {
 } from "./state.mjs";
 import { MSEHLSPlayer, isMSEHLSSupported } from "./hlsplayer.mjs";
 
+// Marks requests made by this page. A cross-site page cannot set a custom header
+// without a CORS preflight, so the backend accepts writes carrying it even when the
+// fnOS gateway has rewritten Host and dropped Sec-Fetch-Site.
+const CLIENT_HEADER = { "X-AirTV-Client": "web" };
+
 const POLL_INTERVAL_MS = 2000;
 const ICE_GATHER_TIMEOUT_MS = 1500;
 const WEBRTC_START_TIMEOUT_MS = 8000;
@@ -217,6 +222,7 @@ async function apiRequest(url, options = {}) {
     credentials: "same-origin",
     headers: {
       Accept: "application/json",
+      ...CLIENT_HEADER,
       ...(options.body ? { "Content-Type": "application/json" } : {}),
       ...(options.headers || {}),
     },
@@ -320,6 +326,7 @@ function teardownPlayer(resetReconnect = true) {
     fetch(sessionUrl, {
       method: "DELETE",
       credentials: "same-origin",
+      headers: CLIENT_HEADER,
       keepalive: true,
     }).catch(() => {});
   }
@@ -588,6 +595,7 @@ async function startWebRTC(gen, whepUrl, hlsUrl) {
       method: "POST",
       credentials: "same-origin",
       headers: {
+        ...CLIENT_HEADER,
         "Content-Type": "application/sdp",
         Accept: "application/sdp",
       },
@@ -1554,7 +1562,7 @@ async function webLog(level, message) {
     const resp = await fetch("./api/v1/logs/client", {
       method: "POST",
       credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
+      headers: { ...CLIENT_HEADER, "Content-Type": "application/json" },
       body: JSON.stringify({ level: entry.level, message: entry.message }),
       keepalive: true,
     });
