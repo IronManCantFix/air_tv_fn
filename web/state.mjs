@@ -153,3 +153,25 @@ export function preferredTransport(issue, issueAt, manual = false, now = Date.no
   }
   return "webrtc";
 }
+
+/**
+ * Decides what the page should do with the player for a given pipeline state.
+ *
+ * "reconnect" matters: a manual refresh (or an automatic attempt) can fail while the
+ * stream is still restarting, leaving the player in "error". Previously only "idle"
+ * triggered a connect, so once the pipeline came back the page stayed on the error
+ * overlay until the user pressed refresh again. Now a live stream re-arms the retry.
+ */
+export function playerActionFor(phase, streamReady, playerState) {
+  const live = phase === "streaming" && streamReady !== false;
+  if (!live) {
+    return playerState === "idle" ? "none" : "teardown";
+  }
+  if (playerState === "idle") {
+    return "connect";
+  }
+  if (playerState === "error") {
+    return "reconnect";
+  }
+  return "none";
+}

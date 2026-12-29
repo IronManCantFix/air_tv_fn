@@ -8,6 +8,7 @@ import {
   remoteErrorMessage,
   shouldRetryWebRTC,
   preferredTransport,
+  playerActionFor,
 } from "./state.mjs";
 
 test("TestStatusLabel", () => {
@@ -120,4 +121,25 @@ test("TestPreferredTransport", () => {
     preferredTransport("当前浏览器不支持 WebRTC", Number.MAX_SAFE_INTEGER, true, now),
     "hls"
   );
+});
+
+test("TestPlayerActionFor", () => {
+  // Idle player + live stream: start playing.
+  assert.equal(playerActionFor("streaming", true, "idle"), "connect");
+
+  // A previous attempt failed but the stream is live again: retry, do not stay stuck
+  // on the error overlay (the "refreshed and it never reconnected" symptom).
+  assert.equal(playerActionFor("streaming", true, "error"), "reconnect");
+
+  // Already playing: leave it alone.
+  assert.equal(playerActionFor("streaming", true, "webrtc"), "none");
+  assert.equal(playerActionFor("streaming", true, "hls"), "none");
+
+  // Stream not ready yet: do not connect (this is what caused WHEP 404 races).
+  assert.equal(playerActionFor("streaming", false, "idle"), "none");
+
+  // Pipeline not streaming: tear down anything running, do nothing when idle.
+  assert.equal(playerActionFor("backoff", true, "webrtc"), "teardown");
+  assert.equal(playerActionFor("stopped", false, "idle"), "none");
+  assert.equal(playerActionFor("streaming", undefined, "idle"), "connect");
 });

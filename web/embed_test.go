@@ -251,3 +251,46 @@ func TestRemoteDockNeverScrolls(t *testing.T) {
 		}
 	}
 }
+
+// TestRemoteFeedbackFloats guards the layout requirement that a remote feedback
+// banner must not shift the remote's controls. It therefore has to be positioned
+// out of flow (fixed) rather than sitting in the dock's flex column.
+func TestRemoteFeedbackFloats(t *testing.T) {
+	data, err := assets.ReadFile("app.css")
+	if err != nil {
+		t.Fatalf("read app.css: %v", err)
+	}
+	css := string(data)
+
+	block := ruleBody(css, ".remote-feedback,\n.remote-error")
+	if block == "" {
+		t.Fatal("app.css missing the shared .remote-feedback/.remote-error rule")
+	}
+	for _, want := range []string{"position: fixed", "top: calc(var(--topbar-h)", "left: 50%", "z-index:"} {
+		if !strings.Contains(block, want) {
+			t.Errorf("remote feedback rule missing %q (must float, not shift layout)", want)
+		}
+	}
+	// An in-flow banner in the dock column is what shifted the buttons.
+	if strings.Contains(block, "flex: 0 0 auto") {
+		t.Error("remote feedback must not be a flex item in the dock column")
+	}
+}
+
+// ruleBody returns the declarations of the first rule whose selector list matches.
+func ruleBody(css, selector string) string {
+	idx := strings.Index(css, selector)
+	if idx < 0 {
+		return ""
+	}
+	open := strings.Index(css[idx:], "{")
+	if open < 0 {
+		return ""
+	}
+	start := idx + open + 1
+	end := strings.Index(css[start:], "}")
+	if end < 0 {
+		return ""
+	}
+	return css[start : start+end]
+}

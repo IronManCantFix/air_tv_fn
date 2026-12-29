@@ -861,28 +861,49 @@ body.remote-collapsed .remote-dock {
   padding: 1px 0;
 }
 
-.remote-feedback {
-  flex: 0 0 auto;
-  padding: 8px 10px;
+/* Remote feedback floats over the page instead of sitting in the dock's flex flow:
+   an in-flow banner at the bottom of the dock shifted every control above it, which
+   made the remote jump while tapping. Fixed positioning takes it out of layout, so
+   the buttons stay put. */
+.remote-feedback,
+.remote-error {
+  position: fixed;
+  top: calc(var(--topbar-h) + 12px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 70;
+  width: max-content;
+  max-width: min(420px, calc(100vw - 24px));
   border-radius: var(--radius-sm);
-  font-size: 12px;
+  font-size: 12.5px;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+}
+
+.remote-feedback {
+  padding: 9px 14px;
   color: #86efac;
-  background: rgba(34, 197, 94, 0.12);
-  border: 1px solid rgba(34, 197, 94, 0.3);
+  background: rgba(16, 48, 30, 0.96);
+  border: 1px solid rgba(34, 197, 94, 0.45);
   text-align: center;
 }
 
 .remote-error {
-  flex: 0 0 auto;
   padding: 10px 12px;
-  border-radius: var(--radius-sm);
-  font-size: 12px;
   color: #fca5a5;
-  background: rgba(239, 68, 68, 0.12);
-  border: 1px solid rgba(239, 68, 68, 0.35);
+  background: rgba(59, 16, 20, 0.96);
+  border: 1px solid rgba(239, 68, 68, 0.45);
   display: flex;
   flex-direction: column;
   gap: 6px;
+  pointer-events: auto;
+}
+
+@media (max-width: 768px) {
+  .remote-feedback,
+  .remote-error {
+    top: calc(50px + env(safe-area-inset-top, 0px) + 10px);
+  }
 }
 
 .btn-settings {

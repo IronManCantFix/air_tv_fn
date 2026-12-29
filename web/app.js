@@ -6,7 +6,7 @@ import {
   remoteErrorMessage,
 } from "./state.mjs";
 import { MSEHLSPlayer, isMSEHLSSupported } from "./hlsplayer.mjs";
-import { shouldRetryWebRTC, preferredTransport } from "./state.mjs";
+import { shouldRetryWebRTC, preferredTransport, playerActionFor } from "./state.mjs";
 
 // Marks requests made by this page. A cross-site page cannot set a custom header
 // without a CORS preflight, so the backend accepts writes carrying it even when the
@@ -498,6 +498,13 @@ function noteWebRTCIssue(reason) {
 }
 
 function connectPlayer(manual = false) {
+  // Any pending auto-reconnect must be cancelled here: otherwise that timer fires after
+  // this attempt is already playing and tears the healthy connection down again, which
+  // is exactly the "refreshed but it did not stay connected" symptom.
+  if (appState.playerReconnectTimer) {
+    clearTimeout(appState.playerReconnectTimer);
+    appState.playerReconnectTimer = null;
+  }
   // A failure describes the current network path, not the page: after a while (or on
   // a manual refresh) try WebRTC again so moving back onto the LAN restores low latency.
   if (shouldRetryWebRTC(appState.webrtcIssue, appState.webrtcIssueAt)) {
@@ -729,12 +736,14 @@ function renderStatus(status) {
   dom.statusCapture.textContent = formatCapture(status?.capture);
   dom.statusVersion.textContent = status?.version ? `v${status.version}` : "v--";
 
-  const shouldPlay = phase === "streaming" && (status?.stream?.ready !== false);
-  if (shouldPlay) {
-    if (appState.playerState === "idle") {
-      connectPlayer();
-    }
-  } else if (appState.playerState !== "idle") {
+  const action = playerActionFor(phase, status?.stream?.ready, appState.playerState);
+  if (action === "connect") {
+    connectPlayer();
+  } else if (action === "reconnect") {
+    // The stream is live again but a previous attempt failed: retry instead of
+    // leaving the page stuck on the error overlay until the user refreshes.
+    schedulePlayerReconnect();
+  } else if (action === "teardown") {
     teardownPlayer(true);
   }
 
