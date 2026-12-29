@@ -1,0 +1,12 @@
+appname=airtv
+version=0.1.0
+display_name=AIR_TV
+desc=LAN Android TV live viewer and Home Assistant IR remote for fnOS
+platform=x86
+source=thirdparty
+maintainer=AIR_TV Maintainers
+desktop_uidir=ui
+desktop_applaunchname=airtv.main
+checkport=false
+ctl_stop=true
+# os_min_version is intentionally omitted until verified on target fnOS (see design §11).

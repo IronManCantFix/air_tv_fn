@@ -1,0 +1,19 @@
+#!/bin/bash
+set -euo pipefail
+
+# Post-install hook: idempotently prepare runtime directories without overwriting user data.
+if [ -n "${TRIM_PKGETC:-}" ]; then
+  mkdir -p "$TRIM_PKGETC"
+fi
+if [ -n "${TRIM_PKGVAR:-}" ]; then
+  mkdir -p "$TRIM_PKGVAR/logs"
+fi
+if [ -n "${TRIM_PKGTMP:-}" ]; then
+  mkdir -p "$TRIM_PKGTMP"
+fi
+if [ -n "${TRIM_PKGHOME:-}" ]; then
+  mkdir -p "$TRIM_PKGHOME/.android"
+  chmod 700 "$TRIM_PKGHOME/.android"
+fi
+
+exit 0

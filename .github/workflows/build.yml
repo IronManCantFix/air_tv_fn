@@ -1,0 +1,215 @@
+name: AIR_TV Build and Release
+
+on:
+  pull_request:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Test and Build (linux/amd64)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Verify pinned versions and workflow invariants
+        run: bash scripts/check-pins.sh
+
+      - name: Load pinned toolchain versions
+        run: |
+          set -euo pipefail
+          # shellcheck source=third_party/versions.env
+          source third_party/versions.env
+          printf 'GO_VERSION=%s\n' "$GO_VERSION" >> "$GITHUB_ENV"
+          printf 'NODE_VERSION=%s\n' "$NODE_VERSION" >> "$GITHUB_ENV"
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Check Go formatting
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [[ -n "$unformatted" ]]; then
+            printf 'The following Go files are not gofmt-formatted:\n%s\n' "$unformatted" >&2
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run Go tests with race detector
+        run: go test -race ./...
+
+      - name: Run frontend pure-logic tests
+        run: node --test web/state.test.mjs
+
+      - name: Run Phase 0 preflight script tests
+        run: bash scripts/phase0-preflight_test.sh
+
+      - name: Validate shell scripts syntax
+        run: bash -n packaging/fnos/airtv/cmd/* scripts/*.sh
+
+      - name: Build static Linux amd64 binary
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="0.0.0-pr.${GITHUB_SHA:0:7}"
+          fi
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+            -trimpath \
+            -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${GITHUB_SHA}" \
+            -o build/airtv \
+            ./cmd/airtv
+
+      - name: Fetch and verify pinned third-party artifacts
+        run: bash scripts/fetch-third-party.sh
+
+      - name: Build unsigned check FPK (non-release)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: bash scripts/build-fnos.sh --unsigned
+
+      - name: Upload unsigned non-release FPK artifact
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: airtv-unsigned-nonrelease-x86_64-${{ github.sha }}
+          path: dist/*-unsigned-nonrelease.fpk*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Signed Release (fnOS x86_64)
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Verify pinned versions and workflow invariants
+        run: bash scripts/check-pins.sh
+
+      - name: Load pinned toolchain versions
+        run: |
+          set -euo pipefail
+          # shellcheck source=third_party/versions.env
+          source third_party/versions.env
+          printf 'GO_VERSION=%s\n' "$GO_VERSION" >> "$GITHUB_ENV"
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Build static Linux amd64 release binary
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          VERSION="${GITHUB_REF_NAME#v}"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+            -trimpath \
+            -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${GITHUB_SHA}" \
+            -o build/airtv \
+            ./cmd/airtv
+
+      - name: Fetch and verify pinned third-party artifacts
+        run: bash scripts/fetch-third-party.sh
+
+      - name: Build signed FPK with fnpack
+        env:
+          FNPACK_CERT: ${{ secrets.FNPACK_CERT }}
+          FNPACK_KEY: ${{ secrets.FNPACK_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${FNPACK_CERT:-}" || -z "${FNPACK_KEY:-}" ]]; then
+            printf 'ERROR: FNPACK_CERT and FNPACK_KEY repository secrets are required for tag releases\n' >&2
+            exit 1
+          fi
+
+          SIGN_DIR="$(mktemp -d)"
+          chmod 0700 "$SIGN_DIR"
+          cleanup() {
+            rm -rf "$SIGN_DIR"
+          }
+          trap cleanup EXIT
+
+          write_secret_pem() {
+            local raw="$1"
+            local out="$2"
+            umask 077
+            if printf '%s' "$raw" | grep -q -- '-----BEGIN '; then
+              printf '%s\n' "$raw" > "$out"
+            else
+              printf '%s' "$raw" | base64 -d > "$out"
+            fi
+            chmod 0600 "$out"
+          }
+
+          write_secret_pem "$FNPACK_CERT" "${SIGN_DIR}/developer.crt"
+          write_secret_pem "$FNPACK_KEY" "${SIGN_DIR}/developer.key"
+
+          bash scripts/build-fnos.sh \
+            --sign \
+            --version "${GITHUB_REF_NAME}" \
+            --cert "${SIGN_DIR}/developer.crt" \
+            --key "${SIGN_DIR}/developer.key"
+
+      - name: Upload signed release artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: airtv-signed-release-${{ github.ref_name }}-x86_64
+          path: dist/airtv-*-x86_64.fpk*
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          FPK_FILE="dist/airtv-${VERSION}-x86_64.fpk"
+          SHA_FILE="${FPK_FILE}.sha256"
+
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "$NOTES_FILE"' EXIT
+          {
+            printf '## AIR_TV %s (fnOS x86_64)\n\n' "${GITHUB_REF_NAME}"
+            printf -- '- **Commit**: `%s`\n' "${GITHUB_SHA}"
+            printf -- '- **Package**: `%s`\n' "$(basename "$FPK_FILE")"
+            printf -- '- **SHA-256**: `%s`\n\n' "$(awk '{print $1}' "$SHA_FILE")"
+            printf '> Note: CI build and signing checks pass automatically; real fnOS NAS, Android TV, browser WebRTC, and Home Assistant acceptance must be completed and recorded separately.\n'
+          } > "$NOTES_FILE"
+
+          gh release create "${GITHUB_REF_NAME}" \
+            "$FPK_FILE" \
+            "$SHA_FILE" \
+            --title "AIR_TV ${GITHUB_REF_NAME}" \
+            --notes-file "$NOTES_FILE"

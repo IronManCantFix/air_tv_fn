@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+
+# Pre-uninstall hook: never delete user configs or screenshots.
+exit 0

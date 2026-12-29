@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+
+# Pre-upgrade hook: preserve existing configuration, ADB keys, state, and user screenshots.
+exit 0

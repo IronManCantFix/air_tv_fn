@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+
+# Pre-install hook: intentionally a safe idempotent no-op.
+exit 0

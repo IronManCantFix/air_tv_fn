@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+
+# Pre-config hook: safe idempotent no-op.
+exit 0

@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+
+# Post-config hook: safe idempotent no-op.
+exit 0

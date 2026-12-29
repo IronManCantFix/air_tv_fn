@@ -1,0 +1,14 @@
+{
+  "data-share": {
+    "shares": [
+      {
+        "name": "airtv/screenshots",
+        "permission": {
+          "rw": [
+            "airtv"
+          ]
+        }
+      }
+    ]
+  }
+}
