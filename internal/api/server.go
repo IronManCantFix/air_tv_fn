@@ -12,11 +12,13 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/IronManCantFix/air_tv_fn/internal/adb"
 	"github.com/IronManCantFix/air_tv_fn/internal/config"
+	"github.com/IronManCantFix/air_tv_fn/internal/logging"
 	"github.com/IronManCantFix/air_tv_fn/internal/remote"
 	"github.com/IronManCantFix/air_tv_fn/internal/screenshot"
 	"github.com/IronManCantFix/air_tv_fn/internal/update"
@@ -90,6 +92,7 @@ type Deps struct {
 	Remote             func() remote.Controller
 	UpdateRemoteConfig func(context.Context, RemoteConfigPatch) error
 	Updater            *update.Service
+	LogBuffer          *logging.RingBuffer
 	WHEPProxy          func() http.Handler
 	HLSProxy           func() http.Handler
 	WebHandler         http.Handler
@@ -228,6 +231,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleUpdateFetch(w, req)
 	case strippedEscaped == "/api/v1/update/download":
 		s.handleUpdateDownload(w, req)
+	case strippedEscaped == "/api/v1/logs":
+		s.handleLogs(w, req)
+	case strippedEscaped == "/api/v1/logs/client":
+		s.handleClientLog(w, req)
 	case strippedEscaped == "/stream/whep" || strings.HasPrefix(strippedEscaped, "/stream/whep/"):
 		s.handleWHEP(w, req)
 	case strippedEscaped == "/stream/hls" || strings.HasPrefix(strippedEscaped, "/stream/hls/"):
@@ -775,6 +782,72 @@ func (s *server) handleUpdateDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = io.Copy(w, rc)
+}
+
+// handleLogs returns the newest captured log records for the in-app log panel.
+// GET /api/v1/logs?tail=300
+func (s *server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w, http.MethodGet)
+		return
+	}
+	if s.deps.LogBuffer == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "日志服务暂不可用")
+		return
+	}
+
+	tail := 300
+	if raw := strings.TrimSpace(r.URL.Query().Get("tail")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 2000 {
+			tail = n
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"entries": s.deps.LogBuffer.Tail(tail),
+		"now":     time.Now(),
+	})
+}
+
+// handleClientLog records a browser-side event (player negotiation, fallback
+// decisions) next to the server logs so one copy captures the whole picture.
+// POST /api/v1/logs/client
+func (s *server) handleClientLog(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if s.deps.LogBuffer == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "日志服务暂不可用")
+		return
+	}
+
+	var body struct {
+		Level   string `json:"level"`
+		Message string `json:"message"`
+	}
+	if !decodeJSONBody(w, r, &body, false) {
+		return
+	}
+
+	level := strings.ToLower(strings.TrimSpace(body.Level))
+	switch level {
+	case "info", "warn", "error":
+	default:
+		level = "info"
+	}
+
+	message := strings.TrimSpace(body.Message)
+	if message == "" {
+		writeError(w, http.StatusBadRequest, "invalid_input", "日志内容不能为空")
+		return
+	}
+	if len(message) > logging.MaxEntryMessageBytes {
+		message = message[:logging.MaxEntryMessageBytes]
+	}
+
+	s.deps.LogBuffer.Add(level, "web", message)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *server) handleWHEP(w http.ResponseWriter, r *http.Request) {

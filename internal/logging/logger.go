@@ -24,6 +24,8 @@ type Options struct {
 	MaxBytes int64
 	MaxFiles int
 	Level    slog.Level
+	// Buffer, when set, also keeps recent records in memory for the web log panel.
+	Buffer *RingBuffer
 }
 
 // NewLogger creates a JSON slog.Logger backed by a thread-safe size-rotating
@@ -59,8 +61,11 @@ func NewLogger(opts Options) (*slog.Logger, io.Closer, error) {
 		return nil, nil, err
 	}
 
-	handler := slog.NewJSONHandler(w, &slog.HandlerOptions{Level: opts.Level})
-	return slog.New(handler), w, nil
+	var slogHandler slog.Handler = slog.NewJSONHandler(w, &slog.HandlerOptions{Level: opts.Level})
+	if opts.Buffer != nil {
+		slogHandler = NewBufferHandler(slogHandler, opts.Buffer)
+	}
+	return slog.New(slogHandler), w, nil
 }
 
 type rotatingWriter struct {

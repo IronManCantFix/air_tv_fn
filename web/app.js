@@ -5,9 +5,12 @@ import {
   formatCapture,
   remoteErrorMessage,
 } from "./state.mjs";
+import { MSEHLSPlayer, isMSEHLSSupported } from "./hlsplayer.mjs";
 
 const POLL_INTERVAL_MS = 2000;
 const ICE_GATHER_TIMEOUT_MS = 1500;
+const WEBRTC_START_TIMEOUT_MS = 8000;
+const HLS_START_TIMEOUT_MS = 25000;
 const FEEDBACK_TIMEOUT_MS = 3200;
 const WIDE_BREAKPOINT_PX = 1024;
 
@@ -134,6 +137,20 @@ const dom = {
   screenshotsError: document.getElementById("screenshots-error"),
   screenshotsEmpty: document.getElementById("screenshots-empty"),
   screenshotsGrid: document.getElementById("screenshots-grid"),
+
+  logsModal: document.getElementById("logs-modal"),
+  btnOpenLogs: document.getElementById("btn-open-logs"),
+  btnCloseLogs: document.getElementById("btn-close-logs"),
+  btnCopyLogs: document.getElementById("btn-copy-logs"),
+  btnRefreshLogs: document.getElementById("btn-refresh-logs"),
+  logsAutorefresh: document.getElementById("logs-autorefresh"),
+  logsOnlyProblems: document.getElementById("logs-only-problems"),
+  logsCount: document.getElementById("logs-count"),
+  logsContent: document.getElementById("logs-content"),
+  logsError: document.getElementById("logs-error"),
+  logsFeedback: document.getElementById("logs-feedback"),
+  logsSubtitle: document.getElementById("logs-subtitle"),
+  logErrorDot: document.getElementById("log-error-dot"),
 };
 
 const appState = {
@@ -153,6 +170,19 @@ const appState = {
   playerReconnectTimer: null,
   playerReconnectAttempt: 0,
   playerGeneration: 0,
+  playerStartTimer: null,
+  playerDisconnectTimer: null,
+  pendingMode: "", // webrtc | hls while waiting for the first decoded frame
+  playerDetail: "",
+  webrtcIssue: "", // non-empty once WebRTC media failed on this page; next attempts use HLS
+  hlsPlayer: null,
+
+  logsTimer: null,
+  logsBackgroundTimer: null,
+  logsEntries: [],
+  logsLocalFallback: [], // browser events that could not reach the server
+  logsCopyText: "",
+  localIceCandidates: [],
 };
 
 function showFeedback(el, text, persist = false) {
@@ -246,10 +276,22 @@ function resolveSameOriginUrl(locationHeader, baseUrl) {
   }
 }
 
-/* ---------------- Video Player (WHEP + HLS Fallback) ---------------- */
+/* ---------------- Video Player (WebRTC first, HLS over gateway fallback) ---------------- */
+
+function clearPlayerTimers() {
+  if (appState.playerStartTimer) {
+    clearTimeout(appState.playerStartTimer);
+    appState.playerStartTimer = null;
+  }
+  if (appState.playerDisconnectTimer) {
+    clearTimeout(appState.playerDisconnectTimer);
+    appState.playerDisconnectTimer = null;
+  }
+}
 
 function teardownPlayer(resetReconnect = true) {
   appState.playerGeneration += 1;
+  clearPlayerTimers();
 
   if (resetReconnect && appState.playerReconnectTimer) {
     clearTimeout(appState.playerReconnectTimer);
@@ -279,6 +321,11 @@ function teardownPlayer(resetReconnect = true) {
     }).catch(() => {});
   }
 
+  if (appState.hlsPlayer) {
+    appState.hlsPlayer.stop();
+    appState.hlsPlayer = null;
+  }
+
   dom.videoEl.pause();
   dom.videoEl.srcObject = null;
   if (dom.videoEl.getAttribute("src")) {
@@ -286,6 +333,8 @@ function teardownPlayer(resetReconnect = true) {
     dom.videoEl.load();
   }
   appState.playerState = "idle";
+  appState.pendingMode = "";
+  appState.playerDetail = "";
 }
 
 function waitForIceGathering(pc, timeoutMs) {
@@ -329,99 +378,208 @@ function schedulePlayerReconnect() {
   }, delayMs);
 }
 
-function tryHLSFallback(hlsUrl, gen) {
-  if (gen !== appState.playerGeneration) {
-    return false;
-  }
-  if (!hlsUrl || typeof dom.videoEl.canPlayType !== "function") {
-    return false;
-  }
-  const canPlay = dom.videoEl.canPlayType("application/vnd.apple.mpegurl");
-  if (!canPlay) {
-    return false;
-  }
-  appState.playerState = "hls";
-  appState.playerError = "";
-  dom.videoEl.src = hlsUrl;
-  dom.videoEl.play().catch(() => {});
+function setPlayerDetail(gen, text) {
+  if (gen !== appState.playerGeneration) return;
+  appState.playerDetail = text;
   renderVideoOverlay();
-  return true;
 }
 
-async function connectPlayer() {
+// A track or an open connection is not a picture: only a decoded frame counts as playing.
+function handleVideoProgress() {
+  const mode = appState.pendingMode;
+  if (!mode) return;
+  const v = dom.videoEl;
+  if (v.videoWidth > 0 && v.readyState >= 2) {
+    clearPlayerTimers();
+    appState.pendingMode = "";
+    appState.playerState = mode;
+    appState.playerError = "";
+    appState.playerDetail = "";
+    appState.playerReconnectAttempt = 0;
+    renderVideoOverlay();
+    webLog("info", `画面已出图（${mode === "hls" ? "HLS" : "WebRTC"}）：${v.videoWidth}x${v.videoHeight}`);
+  }
+}
+
+function handleVideoError() {
+  // Only native HLS reports through the element; MSE errors surface via the player.
+  if (appState.hlsPlayer || !dom.videoEl.getAttribute("src")) return;
+  const mediaErr = dom.videoEl.error;
+  const detail = mediaErr ? `code ${mediaErr.code}${mediaErr.message ? ` ${mediaErr.message}` : ""}` : "未知";
+  webLog("warn", `video 元素报错：${detail}`);
+  if (appState.pendingMode === "hls" || appState.playerState === "hls") {
+    failHLS(appState.playerGeneration, new Error(`浏览器原生 HLS 播放出错（${detail}）`));
+  }
+}
+
+function failHLS(gen, err) {
+  if (gen !== appState.playerGeneration) return;
+  const webrtcIssue = appState.webrtcIssue;
+  teardownPlayer(false);
+  appState.playerState = "error";
+  const hlsMsg = err && err.message ? err.message : "未知错误";
+  webLog("error", `HLS 回退失败：${hlsMsg}${webrtcIssue ? `（WebRTC 原因：${webrtcIssue}）` : ""}`);
+  appState.playerError = webrtcIssue
+    ? `${webrtcIssue}；HLS 回退也失败（${hlsMsg}）。`
+    : `HLS 播放失败（${hlsMsg}）。`;
+  renderVideoOverlay();
+  schedulePlayerReconnect();
+}
+
+function startHLS(gen, hlsUrl) {
+  webLog("warn", `改用 HLS：${hlsUrl}${appState.webrtcIssue ? `；WebRTC 失败原因：${appState.webrtcIssue}` : ""}`);
+  appState.pendingMode = "hls";
+  appState.playerState = "connecting";
+  appState.playerDetail = appState.webrtcIssue
+    ? `${appState.webrtcIssue}，已自动改用 HLS 经 fnOS 网关播放（延迟约 3–6 秒）…`
+    : "正在通过 HLS 加载画面…";
+  renderVideoOverlay();
+
+  appState.playerStartTimer = setTimeout(() => {
+    failHLS(gen, new Error(`${Math.round(HLS_START_TIMEOUT_MS / 1000)} 秒内未收到画面`));
+  }, HLS_START_TIMEOUT_MS);
+
+  if (isMSEHLSSupported()) {
+    const player = new MSEHLSPlayer(dom.videoEl, hlsUrl, {
+      onError: (err) => failHLS(gen, err),
+    });
+    appState.hlsPlayer = player;
+    player.start();
+    return;
+  }
+
+  if (typeof dom.videoEl.canPlayType === "function" && dom.videoEl.canPlayType("application/vnd.apple.mpegurl")) {
+    dom.videoEl.src = hlsUrl;
+    dom.videoEl.play().catch(() => {});
+    return;
+  }
+
+  failHLS(gen, new Error("当前浏览器既不支持 MSE 也不支持原生 HLS"));
+}
+
+function fallbackToHLS(gen, reason, hlsUrl) {
+  if (gen !== appState.playerGeneration) return;
+  webLog("warn", `WebRTC 未出图，回退 HLS：${reason}`);
+  teardownPlayer(false);
+  appState.webrtcIssue = reason;
+  startHLS(appState.playerGeneration, hlsUrl);
+}
+
+function playerUrls() {
+  return {
+    whepUrl: normalizeRelativeUrl(
+      appState.status?.webrtcUrl ?? appState.status?.webrtc_url,
+      "./stream/whep"
+    ),
+    hlsUrl: normalizeRelativeUrl(
+      appState.status?.hlsUrl ?? appState.status?.hls_url,
+      "./stream/hls/index.m3u8"
+    ),
+  };
+}
+
+// manual=true (refresh buttons) retries WebRTC even if it failed earlier in this page.
+function connectPlayer(manual = false) {
+  if (manual) {
+    appState.webrtcIssue = "";
+    appState.playerReconnectAttempt = 0;
+  }
   teardownPlayer(false);
   const gen = appState.playerGeneration;
   appState.playerState = "connecting";
   appState.playerError = "";
-  renderVideoOverlay();
-
-  const whepUrl = normalizeRelativeUrl(
-    appState.status?.webrtcUrl ?? appState.status?.webrtc_url,
-    "./stream/whep"
-  );
-  const hlsUrl = normalizeRelativeUrl(
-    appState.status?.hlsUrl ?? appState.status?.hls_url,
-    "./stream/hls/index.m3u8"
-  );
+  const { whepUrl, hlsUrl } = playerUrls();
 
   if (typeof window.RTCPeerConnection !== "function") {
-    if (!tryHLSFallback(hlsUrl, gen)) {
-      appState.playerState = "error";
-      appState.playerError = "当前浏览器不支持 WebRTC，且不支持原生 HLS 播放。";
-      renderVideoOverlay();
-    }
+    appState.webrtcIssue = "当前浏览器不支持 WebRTC";
+    startHLS(gen, hlsUrl);
     return;
   }
+  if (appState.webrtcIssue) {
+    // WebRTC media already proved unreachable from this network; go straight to HLS.
+    startHLS(gen, hlsUrl);
+    return;
+  }
+  startWebRTC(gen, whepUrl, hlsUrl);
+}
+
+async function startWebRTC(gen, whepUrl, hlsUrl) {
+  webLog("info", `开始 WebRTC 协商：${whepUrl}`);
+  appState.pendingMode = "webrtc";
+  appState.playerDetail = "正在协商 WebRTC 实时画面…";
+  renderVideoOverlay();
 
   const pc = new RTCPeerConnection({ iceServers: [] });
   appState.pc = pc;
+  appState.localIceCandidates = [];
+  pc.onicecandidate = (event) => {
+    if (!event.candidate || !event.candidate.candidate) return;
+    const detail = describeIceCandidateLine(event.candidate.candidate);
+    if (!appState.localIceCandidates.includes(detail)) {
+      appState.localIceCandidates.push(detail);
+    }
+  };
+
+  appState.playerStartTimer = setTimeout(() => {
+    if (gen !== appState.playerGeneration || appState.playerState === "webrtc") return;
+    const state = pc.connectionState || pc.iceConnectionState;
+    const reason = state === "connected"
+      ? `WebRTC 已连通但 ${Math.round(WEBRTC_START_TIMEOUT_MS / 1000)} 秒内未收到画面`
+      : "WebRTC 媒体通道无法连通（浏览器到 NAS 的 UDP 8189 不可达，常见于外网访问或防火墙拦截）";
+    fallbackToHLS(gen, reason, hlsUrl);
+  }, WEBRTC_START_TIMEOUT_MS);
 
   try {
     pc.addTransceiver("video", { direction: "recvonly" });
 
     pc.ontrack = (event) => {
-      if (gen !== appState.playerGeneration) {
-        return;
-      }
+      if (gen !== appState.playerGeneration) return;
       const stream = event.streams && event.streams[0]
         ? event.streams[0]
         : new MediaStream([event.track]);
       dom.videoEl.srcObject = stream;
       dom.videoEl.play().catch(() => {});
-      appState.playerState = "webrtc";
-      appState.playerError = "";
-      appState.playerReconnectAttempt = 0;
-      renderVideoOverlay();
     };
 
-    const handleDisconnect = () => {
-      if (gen !== appState.playerGeneration) {
-        return;
-      }
-      const state = pc.connectionState || pc.iceConnectionState;
+    pc.onconnectionstatechange = () => {
+      if (gen !== appState.playerGeneration) return;
+      const state = pc.connectionState;
+      const playing = appState.playerState === "webrtc";
+      webLog(state === "failed" ? "error" : "info", `WebRTC 连接状态：${state}（ice: ${pc.iceConnectionState}）`);
       if (state === "connected") {
-        appState.playerState = "webrtc";
-        appState.playerError = "";
-        appState.playerReconnectAttempt = 0;
-        renderVideoOverlay();
-      } else if (state === "failed" || state === "disconnected" || state === "closed") {
-        if (!tryHLSFallback(hlsUrl, gen)) {
+        if (appState.playerDisconnectTimer) {
+          clearTimeout(appState.playerDisconnectTimer);
+          appState.playerDisconnectTimer = null;
+        }
+        if (!playing) setPlayerDetail(gen, "WebRTC 媒体通道已连通，等待电视关键帧…");
+      } else if (state === "connecting") {
+        if (!playing) setPlayerDetail(gen, "信令成功，正在建立到 NAS 的 UDP 媒体通道…");
+      } else if (state === "failed" || state === "closed") {
+        if (playing) {
           appState.playerState = "error";
-          appState.playerError = "播放器 WebRTC 连接中断，正在自动重试或可点击「刷新画面」。";
+          appState.playerError = "WebRTC 连接中断，正在自动重连…";
           renderVideoOverlay();
           schedulePlayerReconnect();
+        } else {
+          fallbackToHLS(gen, "WebRTC 媒体通道无法连通（浏览器到 NAS 的 UDP 8189 不可达，常见于外网访问或防火墙拦截）", hlsUrl);
         }
+      } else if (state === "disconnected" && playing && !appState.playerDisconnectTimer) {
+        // "disconnected" is often transient on Wi-Fi; give ICE a moment to recover.
+        appState.playerDisconnectTimer = setTimeout(() => {
+          appState.playerDisconnectTimer = null;
+          if (gen === appState.playerGeneration && pc.connectionState !== "connected") {
+            connectPlayer();
+          }
+        }, 5000);
       }
     };
-
-    pc.onconnectionstatechange = handleDisconnect;
-    pc.oniceconnectionstatechange = handleDisconnect;
 
     const offer = await pc.createOffer();
     if (gen !== appState.playerGeneration) return;
     await pc.setLocalDescription(offer);
     await waitForIceGathering(pc, ICE_GATHER_TIMEOUT_MS);
     if (gen !== appState.playerGeneration) return;
+    webLog("info", `本地 ICE 收集完成（${pc.iceGatheringState}）：${summarizeLocalIceCandidates()}`);
 
     const resp = await fetch(whepUrl, {
       method: "POST",
@@ -432,10 +590,10 @@ async function connectPlayer() {
       },
       body: pc.localDescription.sdp,
     });
-
     if (gen !== appState.playerGeneration) return;
-
     if (!resp.ok) {
+      const body = await resp.text().catch(() => "");
+      webLog("error", `WHEP 信令失败：HTTP ${resp.status}${body ? ` ${body.slice(0, 300)}` : ""}`);
       throw new Error(`WHEP 信令失败（HTTP ${resp.status}）`);
     }
 
@@ -446,22 +604,12 @@ async function connectPlayer() {
 
     const answerSdp = await resp.text();
     if (gen !== appState.playerGeneration) return;
-
     await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+    webLog("info", `WHEP 应答已应用；服务端候选地址：${extractSdpCandidates(answerSdp)}`);
+    setPlayerDetail(gen, "信令成功，正在建立到 NAS 的 UDP 媒体通道…");
   } catch (err) {
-    if (gen !== appState.playerGeneration) {
-      return;
-    }
-    teardownPlayer(false);
-    const nextGen = appState.playerGeneration;
-    if (!tryHLSFallback(hlsUrl, nextGen)) {
-      appState.playerState = "error";
-      appState.playerError = err && err.message
-        ? `播放器连接失败：${err.message}`
-        : "播放器连接失败，请点击「刷新画面」重试。";
-      renderVideoOverlay();
-      schedulePlayerReconnect();
-    }
+    if (gen !== appState.playerGeneration) return;
+    fallbackToHLS(gen, err && err.message ? err.message : "WebRTC 协商失败", hlsUrl);
   }
 }
 
@@ -477,7 +625,7 @@ function renderVideoOverlay() {
   if (appState.playerState === "webrtc") {
     dom.streamModeBadge.textContent = "WebRTC 实时";
   } else if (appState.playerState === "hls") {
-    dom.streamModeBadge.textContent = "HLS 回退";
+    dom.streamModeBadge.textContent = "HLS（经网关）";
   } else if (appState.playerState === "connecting") {
     dom.streamModeBadge.textContent = "建立播放连接";
   } else if (appState.playerState === "error") {
@@ -516,7 +664,7 @@ function renderVideoOverlay() {
     }
     dom.videoOverlayCard.dataset.tone = "warn";
     dom.videoOverlayTitle.textContent = streamReady ? "正在建立视频播放" : "采集已启动，等待关键帧";
-    dom.videoOverlayDetail.textContent = "后台采集正在运行，正在协商本地 WebRTC 画面。";
+    dom.videoOverlayDetail.textContent = appState.playerDetail || "后台采集正在运行，正在协商本地 WebRTC 画面。";
     dom.btnOverlayRetry.hidden = false;
     dom.btnOverlaySettings.hidden = true;
     return;
@@ -1245,11 +1393,253 @@ async function handleFullscreen() {
   showFeedback(dom.videoFeedback, "当前容器限制全屏 API，已切换为应用内剧场模式。");
 }
 
+/* ---------------- Runtime Log Panel ---------------- */
+
+const LOG_PANEL_LIMIT = 400;
+const LOG_PANEL_REFRESH_MS = 2000;
+const LOG_PANEL_BACKGROUND_MS = 30000;
+
+// ICE candidate helpers: the advertised addresses are the single best clue when a
+// WebRTC picture never arrives (a private/LAN address from outside simply cannot work).
+function describeIceCandidateLine(line) {
+  const parts = String(line)
+    .replace(/^a=candidate:/, "")
+    .replace(/^candidate:/, "")
+    .trim()
+    .split(/\s+/);
+  if (parts.length < 8) {
+    return "未知";
+  }
+  const transport = parts[2] || "udp";
+  const address = `${parts[4] || "?"}:${parts[5] || "?"}`;
+  const type = parts[7] || "host";
+  return `${type}/${transport} ${address}`;
+}
+
+function summarizeLocalIceCandidates() {
+  const list = appState.localIceCandidates || [];
+  if (list.length === 0) {
+    return "未收集到本地候选地址";
+  }
+  const shown = list.slice(0, 4).join(", ");
+  return list.length > 4 ? `${shown} …共 ${list.length} 个` : shown;
+}
+
+function extractSdpCandidates(sdp) {
+  const lines = String(sdp || "")
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("a=candidate:"));
+  if (lines.length === 0) {
+    return "无（可能使用 trickle ICE）";
+  }
+  const described = [];
+  const seen = new Set();
+  for (const line of lines) {
+    const detail = describeIceCandidateLine(line);
+    const address = detail.split(" ").pop();
+    if (seen.has(address)) {
+      continue;
+    }
+    seen.add(address);
+    described.push(detail);
+    if (described.length >= 4) {
+      break;
+    }
+  }
+  return described.join(", ");
+}
+
+function formatLogTime(value) {
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) {
+    return "--:--:--";
+  }
+  const pad = (n, width = 2) => String(n).padStart(width, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+}
+
+function formatLogLine(entry) {
+  const level = String(entry.level || "info").toUpperCase().padEnd(5);
+  const source = String(entry.source || "app");
+  return `[${formatLogTime(entry.time)}] ${level} ${source}  ${entry.message || ""}`;
+}
+
+// Reported browser-side events make the player's decisions visible next to the
+// pipeline logs, so one "复制全部" captures the whole story behind a black picture.
+async function webLog(level, message) {
+  const entry = {
+    time: new Date().toISOString(),
+    level: level || "info",
+    source: "web",
+    message: String(message || ""),
+  };
+  if (entry.level === "error") {
+    dom.logErrorDot.hidden = false;
+  }
+  try {
+    const resp = await fetch("./api/v1/logs/client", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ level: entry.level, message: entry.message }),
+      keepalive: true,
+    });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+  } catch {
+    // Keep the event locally so the panel still shows it when the backend is unreachable.
+    appState.logsLocalFallback.push(entry);
+    if (appState.logsLocalFallback.length > 100) {
+      appState.logsLocalFallback.shift();
+    }
+  }
+}
+
+function visibleLogEntries(entries) {
+  const onlyProblems = dom.logsOnlyProblems.checked;
+  return entries.filter((e) => {
+    if (!onlyProblems) return true;
+    return e.level === "error" || e.level === "warn";
+  });
+}
+
+function renderLogs(entries) {
+  const shown = visibleLogEntries(entries);
+  const nearBottom = dom.logsContent.scrollTop + dom.logsContent.clientHeight >= dom.logsContent.scrollHeight - 40;
+
+  dom.logsContent.textContent = "";
+  if (shown.length === 0) {
+    const empty = document.createElement("span");
+    empty.textContent = entries.length === 0 ? "暂无日志记录。" : "当前筛选条件下没有日志。";
+    dom.logsContent.appendChild(empty);
+  } else {
+    shown.forEach((entry, index) => {
+      const span = document.createElement("span");
+      const level = String(entry.level || "info");
+      if (level === "error") {
+        span.className = "log-line-error";
+      } else if (level === "warn") {
+        span.className = "log-line-warn";
+      } else if (entry.source === "web") {
+        span.className = "log-line-web";
+      }
+      span.textContent = formatLogLine(entry) + (index === shown.length - 1 ? "" : "\n");
+      dom.logsContent.appendChild(span);
+    });
+  }
+
+  dom.logsCount.textContent = `${shown.length} / ${entries.length} 条`;
+  appState.logsCopyText = shown.map(formatLogLine).join("\n");
+
+  if (nearBottom) {
+    dom.logsContent.scrollTop = dom.logsContent.scrollHeight;
+  }
+}
+
+async function loadLogs() {
+  let entries = [];
+  try {
+    const payload = await apiRequest(`./api/v1/logs?tail=${LOG_PANEL_LIMIT}`);
+    entries = Array.isArray(payload?.entries) ? payload.entries : [];
+    hideElement(dom.logsError);
+  } catch (err) {
+    showAlert(dom.logsError, err.message || "读取日志失败");
+    entries = [];
+  }
+
+  // Merge browser events that never reached the server, keeping chronological order.
+  const merged = entries.concat(appState.logsLocalFallback);
+  merged.sort((a, b) => new Date(a.time) - new Date(b.time));
+  appState.logsEntries = merged;
+  renderLogs(merged);
+}
+
+function stopLogsTimers() {
+  if (appState.logsTimer) {
+    clearInterval(appState.logsTimer);
+    appState.logsTimer = null;
+  }
+}
+
+function startLogsAutoRefresh() {
+  stopLogsTimers();
+  if (dom.logsAutorefresh.checked) {
+    appState.logsTimer = setInterval(loadLogs, LOG_PANEL_REFRESH_MS);
+  }
+}
+
+function openLogsModal() {
+  dom.logsModal.hidden = false;
+  dom.logErrorDot.hidden = true;
+  hideElement(dom.logsFeedback);
+  loadLogs();
+  startLogsAutoRefresh();
+}
+
+function closeLogsModal() {
+  dom.logsModal.hidden = true;
+  stopLogsTimers();
+}
+
+async function copyLogs() {
+  const text = appState.logsCopyText || "";
+  if (!text) {
+    showFeedback(dom.logsFeedback, "当前没有可复制的日志。");
+    return;
+  }
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      // Fallback for non-secure contexts where the Clipboard API is unavailable.
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      document.execCommand("copy");
+      document.body.removeChild(area);
+    }
+    showFeedback(dom.logsFeedback, "日志已复制到剪贴板。", true);
+  } catch {
+    // Select the content so the user can copy manually if the API is blocked.
+    const range = document.createRange();
+    range.selectNodeContents(dom.logsContent);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    showAlert(dom.logsError, "自动复制被浏览器拦截，日志已选中，请按 Ctrl/Cmd+C 手动复制。");
+  }
+}
+
+// Light background check keeps the top-bar error dot honest while the panel is closed.
+async function pollLogsForErrors() {
+  if (!dom.logsModal.hidden) {
+    return;
+  }
+  try {
+    const payload = await apiRequest("./api/v1/logs?tail=40");
+    const entries = Array.isArray(payload?.entries) ? payload.entries : [];
+    if (entries.some((e) => e.level === "error")) {
+      dom.logErrorDot.hidden = false;
+    }
+  } catch {
+    // Background probe stays silent.
+  }
+}
+
 /* ---------------- Event Binding & Init ---------------- */
 
 function bindEvents() {
-  dom.btnRefreshPlayer.addEventListener("click", () => connectPlayer());
-  dom.btnOverlayRetry.addEventListener("click", () => connectPlayer());
+  dom.btnRefreshPlayer.addEventListener("click", () => connectPlayer(true));
+  dom.btnOverlayRetry.addEventListener("click", () => connectPlayer(true));
+  for (const evt of ["loadeddata", "playing", "resize", "timeupdate"]) {
+    dom.videoEl.addEventListener(evt, handleVideoProgress);
+  }
+  dom.videoEl.addEventListener("error", handleVideoError);
   dom.btnOverlaySettings.addEventListener("click", () => openSettingsModal("capture"));
 
   dom.btnOpenSettings.addEventListener("click", () => openSettingsModal("capture"));
@@ -1273,6 +1663,21 @@ function bindEvents() {
   dom.btnOpenScreenshots.addEventListener("click", () => {
     dom.screenshotsModal.hidden = false;
     loadScreenshots();
+  });
+
+  dom.btnOpenLogs.addEventListener("click", openLogsModal);
+  dom.btnCloseLogs.addEventListener("click", closeLogsModal);
+  dom.btnRefreshLogs.addEventListener("click", () => {
+    hideElement(dom.logsFeedback);
+    loadLogs();
+  });
+  dom.btnCopyLogs.addEventListener("click", copyLogs);
+  dom.logsAutorefresh.addEventListener("change", startLogsAutoRefresh);
+  dom.logsOnlyProblems.addEventListener("change", () => renderLogs(appState.logsEntries));
+  dom.logsModal.addEventListener("click", (event) => {
+    if (event.target === dom.logsModal) {
+      closeLogsModal();
+    }
   });
   dom.btnRefreshScreenshots.addEventListener("click", loadScreenshots);
   dom.btnCloseScreenshots.addEventListener("click", () => {
@@ -1331,6 +1736,8 @@ function bindEvents() {
     if (event.key !== "Escape") return;
     if (!dom.settingsModal.hidden) {
       closeSettingsModal();
+    } else if (!dom.logsModal.hidden) {
+      closeLogsModal();
     } else if (!dom.screenshotsModal.hidden) {
       dom.screenshotsModal.hidden = true;
     } else if (document.body.classList.contains("remote-drawer-open")) {
@@ -1341,6 +1748,10 @@ function bindEvents() {
   });
 
   window.addEventListener("pagehide", () => {
+    if (appState.logsBackgroundTimer) {
+      clearInterval(appState.logsBackgroundTimer);
+      appState.logsBackgroundTimer = null;
+    }
     teardownPlayer(true);
   });
 }
@@ -1349,8 +1760,11 @@ async function init() {
   bindEvents();
   await Promise.all([loadConfig(), loadRemote(), pollStatus()]);
   appState.statusTimer = setInterval(pollStatus, POLL_INTERVAL_MS);
+  appState.logsBackgroundTimer = setInterval(pollLogsForErrors, LOG_PANEL_BACKGROUND_MS);
   // Silently check GitHub Releases once on startup to surface an update dot when newer version exists.
   handleCheckUpdate(true);
+  webLog("info", `页面已加载：${navigator.userAgent}`);
+  webLog("info", `访问地址：${window.location.href}`);
 }
 
 init();

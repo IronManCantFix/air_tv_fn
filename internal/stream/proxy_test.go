@@ -175,3 +175,98 @@ func TestHLSProxyRejectsWriteMethods(t *testing.T) {
 		}
 	}
 }
+
+func TestHLSProxyCookieCheckAndAllowlist(t *testing.T) {
+	var lastPath, lastQuery, lastCookie string
+	calls := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		lastPath = r.URL.Path
+		lastQuery = r.URL.RawQuery
+		lastCookie = r.Header.Get("Cookie")
+		if r.URL.Query().Get("session") == "" && r.URL.Query().Get("cookieCheck") == "" {
+			http.SetCookie(w, &http.Cookie{Name: "cookieCheck", Value: "1"})
+			w.Header().Set("Location", "/airtv/index.m3u8?cookieCheck=1")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		if r.URL.Path == "/airtv/redirect.m3u8" {
+			w.Header().Set("Location", "/airtv/index.m3u8?cookieCheck=1")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "#EXTM3U\n")
+	}))
+	defer upstream.Close()
+
+	handler, err := NewHLSProxy(upstream.URL, "airtv", "reader", "pass")
+	if err != nil {
+		t.Fatalf("NewHLSProxy failed: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/app/airtv/stream/hls/index.m3u8", nil)
+	req.Header.Set("Cookie", "fnos_session=secret")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("index.m3u8 status=%d, want 200 (cookieCheck must be pre-satisfied)", rec.Code)
+	}
+	if lastQuery != "cookieCheck=1" || lastCookie != "" {
+		t.Fatalf("upstream query=%q cookie=%q, want cookieCheck=1 and no cookie", lastQuery, lastCookie)
+	}
+	if rec.Header().Get("Set-Cookie") != "" {
+		t.Fatalf("Set-Cookie must not leak to client")
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/stream/hls/video1_stream.m3u8?session=abc", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || lastPath != "/airtv/video1_stream.m3u8" || lastQuery != "session=abc" {
+		t.Fatalf("media playlist code=%d path=%q query=%q", rec.Code, lastPath, lastQuery)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/app/airtv/stream/hls/redirect.m3u8?session=x", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if got := rec.Header().Get("Location"); got != "index.m3u8?cookieCheck=1" {
+		t.Fatalf("redirect Location=%q, want relative index.m3u8?cookieCheck=1", got)
+	}
+
+	before := calls
+	for _, p := range []string{"/stream/hls", "/stream/hls/", "/stream/hls/hls.min.js", "/stream/hls/sub/x.mp4", "/stream/hls/.hidden.mp4", "/stream/hls/a%2F..%2Fb.mp4"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s status=%d, want 404", p, rec.Code)
+		}
+	}
+	if calls != before {
+		t.Fatalf("disallowed HLS names must not reach upstream")
+	}
+}
+
+func TestWHEPProxyDeleteIsIdempotent(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"status":"error","error":"session not found"}`)
+	}))
+	defer upstream.Close()
+
+	handler, err := NewWHEPProxy(upstream.URL, "airtv", "reader", "pass")
+	if err != nil {
+		t.Fatalf("NewWHEPProxy failed: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/app/airtv/stream/whep/22c56217-51e5", nil))
+	if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
+		t.Fatalf("DELETE on gone session code=%d body=%q, want 200 empty", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/stream/whep", strings.NewReader("v=0")))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("POST 404 must pass through unchanged, got %d", rec.Code)
+	}
+}

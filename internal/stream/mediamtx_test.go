@@ -40,6 +40,8 @@ func TestRenderConfigBindsLoopback(t *testing.T) {
 		"webrtcICEServers2: []",
 		"webrtcAllowOrigins: []",
 		"hlsAllowOrigins: []",
+		"hlsVariant: fmp4",
+		"hlsAlwaysRemux: true",
 		"authMethod: internal",
 		`user: "airtv_pub"`,
 		`action: publish`,

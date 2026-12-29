@@ -14,3 +14,11 @@ third_party/cache/
 ha-token
 .env
 .DS_Store
+
+# Local Go build cache used when the sandbox blocks the default GOCACHE
+.gocache/
+.gotmp/
+
+# MediaMTX auto-generated TLS material from local runs
+auto.crt
+auto.key

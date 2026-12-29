@@ -124,7 +124,14 @@ func RenderMediaMTXConfig(o MediaMTXOptions) ([]byte, error) {
 
 	fmt.Fprintf(&buf, "hls: true\n")
 	fmt.Fprintf(&buf, "hlsAddress: 127.0.0.1:%d\n", o.HLSPort)
-	fmt.Fprintf(&buf, "hlsAllowOrigins: []\n\n")
+	fmt.Fprintf(&buf, "hlsAllowOrigins: []\n")
+	// Plain fMP4 HLS (not low-latency) is playable both natively (Safari/iOS) and by
+	// the embedded MSE player; always-remux keeps the muxer warm so the HTTP fallback
+	// (used when WebRTC UDP media cannot reach the NAS) starts without a cold wait.
+	fmt.Fprintf(&buf, "hlsVariant: fmp4\n")
+	fmt.Fprintf(&buf, "hlsAlwaysRemux: true\n")
+	fmt.Fprintf(&buf, "hlsSegmentCount: 7\n")
+	fmt.Fprintf(&buf, "hlsSegmentDuration: 1s\n\n")
 
 	fmt.Fprintf(&buf, "webrtc: true\n")
 	fmt.Fprintf(&buf, "webrtcAddress: 127.0.0.1:%d\n", o.WebRTCHTTPPort)

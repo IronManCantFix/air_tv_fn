@@ -50,6 +50,21 @@ func NewWHEPProxy(targetBaseURL, streamPath, user, pass string) (http.Handler, e
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			resp.Header.Del("Access-Control-Allow-Origin")
+			// MediaMTX drops a WHEP session as soon as ICE fails or times out, so the
+			// browser's teardown DELETE often races a session that is already gone.
+			// DELETE is idempotent: report success instead of a noisy 404.
+			if resp.Request != nil && resp.Request.Method == http.MethodDelete && resp.StatusCode == http.StatusNotFound {
+				if resp.Body != nil {
+					_ = resp.Body.Close()
+				}
+				resp.StatusCode = http.StatusOK
+				resp.Status = "200 OK"
+				resp.Body = http.NoBody
+				resp.ContentLength = 0
+				resp.Header.Del("Content-Type")
+				resp.Header.Set("Content-Length", "0")
+				return nil
+			}
 			loc := resp.Header.Get("Location")
 			if loc == "" {
 				return nil
@@ -81,22 +96,30 @@ func NewWHEPProxy(targetBaseURL, streamPath, user, pass string) (http.Handler, e
 }
 
 // NewHLSProxy returns a same-origin read-only reverse proxy for /stream/hls/*.
-// It permits only GET and HEAD and injects Basic Auth credentials.
+// It permits only GET and HEAD, only playlist/fMP4 file names, and injects Basic
+// Auth credentials. MediaMTX's bundled HTML player page and scripts are not exposed.
 func NewHLSProxy(targetBaseURL, streamPath, user, pass string) (http.Handler, error) {
 	target, authHeader, err := validateProxyArgs(targetBaseURL, streamPath, user, pass)
 	if err != nil {
 		return nil, err
 	}
+	upstreamPrefix := "/" + streamPath + "/"
 
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			_, rest, _ := splitStreamRoute(pr.In.URL.Path, "/stream/hls")
-			if rest == "" {
-				rest = "/"
-			}
 			pr.SetURL(target)
 			pr.Out.URL.Path = "/" + streamPath + rest
 			pr.Out.URL.RawPath = ""
+			q := pr.Out.URL.Query()
+			// MediaMTX >= 1.2x answers a cookie-less playlist request with a 302 to
+			// "/<path>/index.m3u8?cookieCheck=1". That absolute redirect escapes the
+			// fnOS gateway prefix and cookies are stripped here anyway, so pre-satisfy
+			// the check. Requests that already carry a muxer session need nothing.
+			if q.Get("session") == "" && q.Get("cookieCheck") == "" {
+				q.Set("cookieCheck", "1")
+				pr.Out.URL.RawQuery = q.Encode()
+			}
 			pr.Out.Host = target.Host
 			pr.Out.Header.Set("Authorization", authHeader)
 			pr.Out.Header.Del("Cookie")
@@ -104,6 +127,22 @@ func NewHLSProxy(targetBaseURL, streamPath, user, pass string) (http.Handler, er
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			resp.Header.Del("Access-Control-Allow-Origin")
+			resp.Header.Del("Set-Cookie")
+			if loc := resp.Header.Get("Location"); loc != "" {
+				// Keep any residual redirect inside our mount by making it relative.
+				if u, err := url.Parse(loc); err == nil && u.Host == "" && strings.HasPrefix(u.Path, upstreamPrefix) {
+					name := strings.TrimPrefix(u.Path, upstreamPrefix)
+					if isSafeHLSName(name) {
+						rel := name
+						if u.RawQuery != "" {
+							rel += "?" + u.RawQuery
+						}
+						resp.Header.Set("Location", rel)
+						return nil
+					}
+				}
+				resp.Header.Del("Location")
+			}
 			return nil
 		},
 	}
@@ -115,7 +154,7 @@ func NewHLSProxy(targetBaseURL, streamPath, user, pass string) (http.Handler, er
 			return
 		}
 
-		if _, rest, ok := splitStreamRoute(r.URL.Path, "/stream/hls"); !ok || hasTraversalSegment(rest) {
+		if _, rest, ok := splitStreamRoute(r.URL.Path, "/stream/hls"); !ok || hasTraversalSegment(rest) || !isSafeHLSName(strings.TrimPrefix(rest, "/")) {
 			http.NotFound(w, r)
 			return
 		}
@@ -191,6 +230,25 @@ func sanitizePrefix(p string) string {
 		return ""
 	}
 	return strings.TrimRight(cleaned, "/")
+}
+
+// isSafeHLSName accepts only flat MediaMTX playlist and fMP4 file names such as
+// "index.m3u8", "video1_stream.m3u8" or "ab12_video1_seg3.mp4".
+func isSafeHLSName(name string) bool {
+	if len(name) == 0 || len(name) > 128 {
+		return false
+	}
+	if !strings.HasSuffix(name, ".m3u8") && !strings.HasSuffix(name, ".mp4") {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '-' && c != '_' && c != '.' {
+			return false
+		}
+	}
+	return !strings.HasPrefix(name, ".")
 }
 
 func hasTraversalSegment(p string) bool {

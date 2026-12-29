@@ -19,6 +19,7 @@ import (
 
 	"github.com/IronManCantFix/air_tv_fn/internal/adb"
 	"github.com/IronManCantFix/air_tv_fn/internal/config"
+	"github.com/IronManCantFix/air_tv_fn/internal/logging"
 	"github.com/IronManCantFix/air_tv_fn/internal/remote"
 	"github.com/IronManCantFix/air_tv_fn/internal/screenshot"
 	"github.com/IronManCantFix/air_tv_fn/internal/update"
@@ -950,4 +951,175 @@ func TestUpdateRoutes(t *testing.T) {
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/update/download", nil))
 	assertErrorJSON(t, rec, http.StatusNotFound, "update_not_ready")
+}
+
+func TestLogsEndpointReturnsEntries(t *testing.T) {
+	buf := logging.NewRingBuffer(10)
+	buf.Add("info", "capture", "pipeline started")
+	buf.Add("error", "ffmpeg", "ffmpeg exited: exit status 224")
+
+	h := New(Deps{LogBuffer: buf})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/logs?tail=50", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/logs = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	var payload struct {
+		Entries []logging.Entry `json:"entries"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode logs response: %v; body=%s", err, rec.Body.String())
+	}
+	if len(payload.Entries) != 2 {
+		t.Fatalf("entries = %d, want 2", len(payload.Entries))
+	}
+	if payload.Entries[1].Level != "error" || payload.Entries[1].Source != "ffmpeg" {
+		t.Fatalf("newest entry = %+v, want error/ffmpeg", payload.Entries[1])
+	}
+}
+
+func TestLogsEndpointHonoursTailParameter(t *testing.T) {
+	buf := logging.NewRingBuffer(50)
+	for i := 0; i < 20; i++ {
+		buf.Add("info", "test", "line")
+	}
+	h := New(Deps{LogBuffer: buf})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/logs?tail=5", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	var payload struct {
+		Entries []logging.Entry `json:"entries"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(payload.Entries) != 5 {
+		t.Fatalf("entries = %d, want 5 (tail)", len(payload.Entries))
+	}
+}
+
+func TestLogsEndpointRejectsBadTailAndMethods(t *testing.T) {
+	buf := logging.NewRingBuffer(10)
+	buf.Add("info", "test", "one")
+	h := New(Deps{LogBuffer: buf})
+
+	// An out-of-range or non-numeric tail falls back to the default window, not an error.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/logs?tail=abc", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("tail=abc status = %d, want 200", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/logs", nil))
+	assertErrorJSON(t, rec, http.StatusMethodNotAllowed, "method_not_allowed")
+}
+
+func TestLogsEndpointWithoutBuffer(t *testing.T) {
+	h := New(Deps{})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/logs", nil))
+	assertErrorJSON(t, rec, http.StatusServiceUnavailable, "service_unavailable")
+}
+
+func TestClientLogAppendsEntry(t *testing.T) {
+	buf := logging.NewRingBuffer(10)
+	h := New(Deps{LogBuffer: buf})
+
+	body := strings.NewReader(`{"level":"warn","message":"WebRTC 未出图，回退 HLS"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/logs/client", body)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("POST /api/v1/logs/client = %d, want 204; body=%s", rec.Code, rec.Body.String())
+	}
+
+	entries := buf.Tail(5)
+	if len(entries) != 1 {
+		t.Fatalf("buffer length = %d, want 1", len(entries))
+	}
+	if entries[0].Level != "warn" || entries[0].Source != "web" {
+		t.Fatalf("entry = %+v, want warn/web", entries[0])
+	}
+	if !strings.Contains(entries[0].Message, "回退 HLS") {
+		t.Fatalf("message = %q, want it to contain the browser text", entries[0].Message)
+	}
+}
+
+func TestClientLogNormalisesUnknownLevel(t *testing.T) {
+	buf := logging.NewRingBuffer(10)
+	h := New(Deps{LogBuffer: buf})
+
+	body := strings.NewReader(`{"level":"verbose","message":"hello"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/logs/client", body)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", rec.Code)
+	}
+	if got := buf.Tail(1)[0].Level; got != "info" {
+		t.Fatalf("level = %q, want info fallback", got)
+	}
+}
+
+func TestClientLogRejectsEmptyMessageAndBadJSON(t *testing.T) {
+	buf := logging.NewRingBuffer(10)
+	h := New(Deps{LogBuffer: buf})
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/logs/client", strings.NewReader(`{"level":"info","message":"   "}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	assertErrorJSON(t, rec, http.StatusBadRequest, "invalid_input")
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/logs/client", strings.NewReader(`{not json`))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	assertErrorJSON(t, rec, http.StatusBadRequest, "invalid_json")
+
+	if entries := buf.Tail(5); len(entries) != 0 {
+		t.Fatalf("rejected requests must not append entries, got %+v", entries)
+	}
+}
+
+func TestClientLogRejectsCrossOrigin(t *testing.T) {
+	buf := logging.NewRingBuffer(10)
+	h := New(Deps{LogBuffer: buf})
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/logs/client", strings.NewReader(`{"level":"info","message":"x"}`))
+	req.Host = "nas.local:8888"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "https://evil.example")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	assertErrorJSON(t, rec, http.StatusForbidden, "forbidden_origin")
+}
+
+func TestClientLogWorksBehindGatewayPrefix(t *testing.T) {
+	buf := logging.NewRingBuffer(10)
+	h := New(Deps{BasePrefix: "/app/airtv", LogBuffer: buf})
+
+	req := httptest.NewRequest(http.MethodPost, "/app/airtv/api/v1/logs/client", strings.NewReader(`{"level":"info","message":"prefixed"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204; body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/app/airtv/api/v1/logs", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("prefixed GET logs = %d, want 200", rec.Code)
+	}
 }

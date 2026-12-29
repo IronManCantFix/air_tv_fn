@@ -75,8 +75,10 @@ func Run(ctx context.Context, p Paths, opts RunOptions) error {
 		}
 	}
 
+	logBuffer := logging.NewRingBuffer(500)
 	log, logCloser, err := logging.NewLogger(logging.Options{
-		Dir: p.LogDir(),
+		Dir:    p.LogDir(),
+		Buffer: logBuffer,
 	})
 	if err != nil {
 		return fmt.Errorf("init logger: %w", err)
@@ -279,6 +281,7 @@ func Run(ctx context.Context, p Paths, opts RunOptions) error {
 			CurrentVersion: opts.Version,
 			CacheDir:       filepath.Join(p.TmpDir, "updates"),
 		}),
+		LogBuffer:  logBuffer,
 		WHEPProxy:  backend.WHEPProxy,
 		HLSProxy:   backend.HLSProxy,
 		WebHandler: web.Handler(),
