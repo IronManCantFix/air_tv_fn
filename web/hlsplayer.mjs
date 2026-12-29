@@ -156,6 +156,12 @@ export class MSEHLSPlayer {
         signal: timeoutCtl.signal,
       });
       if (!resp.ok) {
+        if (resp.status === 404) {
+          throw new Error("HLS 列表不存在（HTTP 404），视频流可能尚未输出");
+        }
+        if (resp.status === 403) {
+          throw new Error("HLS 请求被拒绝（HTTP 403）");
+        }
         throw new Error(`HTTP ${resp.status}`);
       }
       return asText ? await resp.text() : await resp.arrayBuffer();

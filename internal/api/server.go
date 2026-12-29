@@ -191,6 +191,14 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if isMutatingMethod(req.Method) {
 		if origin := strings.TrimSpace(req.Header.Get("Origin")); origin != "" {
 			if !isSameOriginRequest(origin, req) {
+				if s.deps.LogBuffer != nil {
+					s.deps.LogBuffer.Add("warn", "api", fmt.Sprintf(
+						"拒绝跨源写请求 method=%s path=%s origin=%q host=%q xfh=%q xfp=%q sec-fetch-site=%q",
+						req.Method, req.URL.Path, origin, req.Host,
+						req.Header.Get("X-Forwarded-Host"), req.Header.Get("X-Forwarded-Port"),
+						req.Header.Get("Sec-Fetch-Site"),
+					))
+				}
 				writeError(w, http.StatusForbidden, "forbidden_origin", "拒绝跨源请求")
 				return
 			}
@@ -1158,16 +1166,71 @@ func isMutatingMethod(method string) bool {
 }
 
 func isSameOriginRequest(origin string, r *http.Request) bool {
-	if isSameOriginHost(origin, r.Host) {
+	origin = strings.TrimSpace(origin)
+	if origin == "" {
 		return true
 	}
-	if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
-		first := strings.TrimSpace(strings.Split(xfh, ",")[0])
-		if isSameOriginHost(origin, first) {
+
+	for _, candidate := range sameOriginHostCandidates(r) {
+		if isSameOriginHost(origin, candidate) {
 			return true
 		}
 	}
-	return false
+
+	// Fetch Metadata: browsers set Sec-Fetch-Site themselves and page scripts cannot
+	// override it, so "same-origin" is a trustworthy signal that the request came
+	// from a page on this very origin. That still holds when the fnOS gateway rewrites
+	// Host / X-Forwarded-Host (which it does for LAN-IP access), so cross-origin
+	// writes stay rejected while genuine same-origin writes no longer 403.
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "same-origin")
+}
+
+// sameOriginHostCandidates lists every host spelling a reverse proxy may have left
+// on the request: the raw Host, X-Forwarded-Host (comma list, optionally paired with
+// X-Forwarded-Port) and the RFC 7239 Forwarded header.
+func sameOriginHostCandidates(r *http.Request) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(host string) {
+		host = strings.TrimSpace(host)
+		if host == "" || seen[host] {
+			return
+		}
+		seen[host] = true
+		out = append(out, host)
+	}
+
+	add(r.Host)
+
+	xfhPort := firstHeaderValue(r.Header.Get("X-Forwarded-Port"))
+	for _, raw := range strings.Split(r.Header.Get("X-Forwarded-Host"), ",") {
+		host := strings.TrimSpace(raw)
+		if host == "" {
+			continue
+		}
+		// Some proxies keep the port only in X-Forwarded-Port; reconstruct it.
+		if xfhPort != "" && !strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+			add(net.JoinHostPort(host, xfhPort))
+		}
+		add(host)
+	}
+
+	for _, forwarded := range strings.Split(r.Header.Get("Forwarded"), ",") {
+		for _, part := range strings.Split(forwarded, ";") {
+			part = strings.TrimSpace(part)
+			if len(part) > 5 && strings.EqualFold(part[:5], "host=") {
+				add(strings.Trim(part[5:], `"`))
+			}
+		}
+	}
+	return out
+}
+
+func firstHeaderValue(raw string) string {
+	if idx := strings.Index(raw, ","); idx >= 0 {
+		raw = raw[:idx]
+	}
+	return strings.TrimSpace(raw)
 }
 
 func isSameOriginHost(origin, reqHost string) bool {

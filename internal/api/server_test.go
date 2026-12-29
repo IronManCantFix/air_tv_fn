@@ -1178,3 +1178,107 @@ func TestUpdateApplyEndpointRejectsUnknownFields(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	assertErrorJSON(t, rec, http.StatusBadRequest, "invalid_json")
 }
+
+func TestOriginAllowsSecFetchSiteSameOriginDespiteRewrittenHost(t *testing.T) {
+	var calls int
+	h := New(Deps{
+		Control: func(context.Context, string) error {
+			calls++
+			return nil
+		},
+	})
+
+	// LAN access through the fnOS gateway: the browser's Origin is the LAN address,
+	// while the gateway may present a different Host / X-Forwarded-Host. The browser
+	// still asserts Sec-Fetch-Site: same-origin, which page scripts cannot forge.
+	req := httptest.NewRequest(http.MethodPost, "http://192.168.5.100:5666/app/airtv/api/v1/service/stop", strings.NewReader("{}"))
+	req.Host = "localhost"
+	req.Header.Set("X-Forwarded-Host", "huangjia.pw:8888")
+	req.Header.Set("Origin", "http://192.168.5.100:5666")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || calls != 1 {
+		t.Fatalf("same-origin POST via LAN got code=%d calls=%d, want 200/1; body=%s", rec.Code, calls, rec.Body.String())
+	}
+
+	// A cross-site page cannot pass this check: browsers send cross-site and scripts
+	// are not allowed to set Sec-Fetch-Site.
+	for _, site := range []string{"cross-site", "same-site"} {
+		req := httptest.NewRequest(http.MethodPost, "http://192.168.5.100:5666/app/airtv/api/v1/service/stop", strings.NewReader("{}"))
+		req.Host = "localhost"
+		req.Header.Set("X-Forwarded-Host", "huangjia.pw:8888")
+		req.Header.Set("Origin", "http://evil.example")
+		req.Header.Set("Sec-Fetch-Site", site)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		assertErrorJSON(t, rec, http.StatusForbidden, "forbidden_origin")
+	}
+	if calls != 1 {
+		t.Fatalf("cross-site requests must not reach Control, calls=%d", calls)
+	}
+}
+
+func TestOriginMatchesForwardedHostLists(t *testing.T) {
+	h := New(Deps{Control: func(context.Context, string) error { return nil }})
+
+	// X-Forwarded-Host may carry a list; either the first or a later entry counts.
+	req := httptest.NewRequest(http.MethodPost, "http://localhost/app/airtv/api/v1/service/start", nil)
+	req.Host = "localhost"
+	req.Header.Set("X-Forwarded-Host", "huangjia.pw:8888, 192.168.5.100:5666")
+	req.Header.Set("Origin", "http://192.168.5.100:5666")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list X-Forwarded-Host got code=%d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Port supplied separately via X-Forwarded-Port.
+	req = httptest.NewRequest(http.MethodPost, "http://localhost/app/airtv/api/v1/service/start", nil)
+	req.Host = "localhost"
+	req.Header.Set("X-Forwarded-Host", "nas.lan")
+	req.Header.Set("X-Forwarded-Port", "5666")
+	req.Header.Set("Origin", "http://nas.lan:5666")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("X-Forwarded-Port got code=%d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	// RFC 7239 Forwarded: host=
+	req = httptest.NewRequest(http.MethodPost, "http://localhost/app/airtv/api/v1/service/start", nil)
+	req.Host = "localhost"
+	req.Header.Set("Forwarded", `for=192.168.5.20;host="192.168.5.100:5666";proto=http`)
+	req.Header.Set("Origin", "http://192.168.5.100:5666")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("Forwarded host got code=%d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestOriginRejectionIsLoggedForDiagnosis(t *testing.T) {
+	buf := logging.NewRingBuffer(10)
+	h := New(Deps{
+		Control:   func(context.Context, string) error { return nil },
+		LogBuffer: buf,
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "http://192.168.5.100:5666/app/airtv/api/v1/service/stop", strings.NewReader("{}"))
+	req.Host = "localhost"
+	req.Header.Set("Origin", "http://192.168.5.100:5666")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	assertErrorJSON(t, rec, http.StatusForbidden, "forbidden_origin")
+
+	entries := buf.Tail(10)
+	if len(entries) == 0 {
+		t.Fatal("origin rejection must be recorded in the log buffer")
+	}
+	msg := entries[len(entries)-1].Message
+	for _, want := range []string{"拒绝跨源写请求", "192.168.5.100:5666", "sec-fetch-site"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("log entry %q missing %q", msg, want)
+		}
+	}
+}

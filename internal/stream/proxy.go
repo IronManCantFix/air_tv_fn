@@ -20,7 +20,7 @@ type prefixCtxKey struct{}
 // It permits only POST, PATCH, DELETE, and OPTIONS, injects Basic Auth credentials,
 // rewrites requests to /<streamPath>/whep..., and rewrites Location response headers
 // so session URLs stay under the client's prefix (e.g. /app/airtv/stream/whep/<id>).
-func NewWHEPProxy(targetBaseURL, streamPath, user, pass string) (http.Handler, error) {
+func NewWHEPProxy(targetBaseURL, streamPath, user, pass string, onStatus ...func(method, path string, status int)) (http.Handler, error) {
 	target, authHeader, err := validateProxyArgs(targetBaseURL, streamPath, user, pass)
 	if err != nil {
 		return nil, err
@@ -49,6 +49,7 @@ func NewWHEPProxy(targetBaseURL, streamPath, user, pass string) (http.Handler, e
 			pr.Out = pr.Out.WithContext(context.WithValue(pr.Out.Context(), prefixCtxKey{}, clientPrefix))
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			notifyUpstreamStatus(resp, onStatus)
 			resp.Header.Del("Access-Control-Allow-Origin")
 			// MediaMTX drops a WHEP session as soon as ICE fails or times out, so the
 			// browser's teardown DELETE often races a session that is already gone.
@@ -98,7 +99,7 @@ func NewWHEPProxy(targetBaseURL, streamPath, user, pass string) (http.Handler, e
 // NewHLSProxy returns a same-origin read-only reverse proxy for /stream/hls/*.
 // It permits only GET and HEAD, only playlist/fMP4 file names, and injects Basic
 // Auth credentials. MediaMTX's bundled HTML player page and scripts are not exposed.
-func NewHLSProxy(targetBaseURL, streamPath, user, pass string) (http.Handler, error) {
+func NewHLSProxy(targetBaseURL, streamPath, user, pass string, onStatus ...func(method, path string, status int)) (http.Handler, error) {
 	target, authHeader, err := validateProxyArgs(targetBaseURL, streamPath, user, pass)
 	if err != nil {
 		return nil, err
@@ -126,6 +127,7 @@ func NewHLSProxy(targetBaseURL, streamPath, user, pass string) (http.Handler, er
 			pr.Out.Header.Del(prefixHeader)
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			notifyUpstreamStatus(resp, onStatus)
 			resp.Header.Del("Access-Control-Allow-Origin")
 			resp.Header.Del("Set-Cookie")
 			if loc := resp.Header.Get("Location"); loc != "" {
@@ -161,6 +163,18 @@ func NewHLSProxy(targetBaseURL, streamPath, user, pass string) (http.Handler, er
 
 		rp.ServeHTTP(w, r)
 	}), nil
+}
+
+// notifyUpstreamStatus reports 4xx/5xx answers from MediaMTX so the in-app log can
+// tell a missing stream (404) apart from a rejected proxy request.
+func notifyUpstreamStatus(resp *http.Response, onStatus []func(method, path string, status int)) {
+	if resp == nil || resp.Request == nil || len(onStatus) == 0 || onStatus[0] == nil {
+		return
+	}
+	if resp.StatusCode < 400 {
+		return
+	}
+	onStatus[0](resp.Request.Method, resp.Request.URL.Path, resp.StatusCode)
 }
 
 func validateProxyArgs(targetBaseURL, streamPath, user, pass string) (*url.URL, string, error) {

@@ -356,11 +356,19 @@ func (b *RealBackend) StartStream(
 		return fmt.Errorf("write mediamtx config: %w", err)
 	}
 
+	// MediaMTX answers 404 for a path that is not live yet; surfacing upstream status
+	// codes in the in-app log makes "black picture" reports diagnosable without SSH.
+	reportUpstream := func(method, path string, status int) {
+		b.log.Warn("upstream stream request failed",
+			"component", "stream", "method", method, "path", path, "status", status)
+	}
+
 	whepProxy, err := stream.NewWHEPProxy(
 		fmt.Sprintf("http://127.0.0.1:%d", webrtcHTTPPort),
 		MediaMTXStreamPath,
 		readUser,
 		readPass,
+		reportUpstream,
 	)
 	if err != nil {
 		_ = os.Remove(mtxConfigPath)
@@ -371,6 +379,7 @@ func (b *RealBackend) StartStream(
 		MediaMTXStreamPath,
 		readUser,
 		readPass,
+		reportUpstream,
 	)
 	if err != nil {
 		_ = os.Remove(mtxConfigPath)

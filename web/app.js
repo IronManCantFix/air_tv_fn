@@ -597,6 +597,9 @@ async function startWebRTC(gen, whepUrl, hlsUrl) {
     if (!resp.ok) {
       const body = await resp.text().catch(() => "");
       webLog("error", `WHEP 信令失败：HTTP ${resp.status}${body ? ` ${body.slice(0, 300)}` : ""}`);
+      if (resp.status === 403) {
+        throw new Error("WHEP 信令被拒绝（403）：反向代理的 Host/Origin 校验未通过，请查看运行日志");
+      }
       throw new Error(`WHEP 信令失败（HTTP ${resp.status}）`);
     }
 
