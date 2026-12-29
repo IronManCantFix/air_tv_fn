@@ -991,8 +991,11 @@ async function loadScreenshots() {
 
 /* ---------------- Remote Dock / Drawer, Theater & Fullscreen ---------------- */
 
-function isWideViewport() {
-  return window.innerWidth > WIDE_BREAKPOINT_PX && !document.body.classList.contains("theater-mode");
+function isInlineRemoteLayout() {
+  if (document.body.classList.contains("theater-mode")) {
+    return false;
+  }
+  return window.innerWidth > WIDE_BREAKPOINT_PX || window.innerWidth <= 768;
 }
 
 function setRemoteDrawerOpen(open) {
@@ -1002,9 +1005,12 @@ function setRemoteDrawerOpen(open) {
 }
 
 function toggleRemotePanel() {
-  if (isWideViewport()) {
+  if (isInlineRemoteLayout()) {
     const collapsed = document.body.classList.toggle("remote-collapsed");
     dom.btnRemoteDrawer.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    if (!collapsed && window.innerWidth <= 768) {
+      dom.remoteSection.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
     return;
   }
   const isOpen = document.body.classList.contains("remote-drawer-open");
@@ -1012,7 +1018,7 @@ function toggleRemotePanel() {
 }
 
 function closeRemotePanel() {
-  if (isWideViewport()) {
+  if (isInlineRemoteLayout()) {
     document.body.classList.add("remote-collapsed");
     dom.btnRemoteDrawer.setAttribute("aria-expanded", "false");
     return;
