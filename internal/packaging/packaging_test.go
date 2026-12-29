@@ -134,8 +134,8 @@ func TestGatewayConfig(t *testing.T) {
 	if strings.ContainsAny(entry.GatewaySocket, `/\`) {
 		t.Errorf("gatewaySocket %q must not contain path separators", entry.GatewaySocket)
 	}
-	if entry.URL != "/app/airtv" {
-		t.Errorf("url = %q, want %q", entry.URL, "/app/airtv")
+	if entry.URL != "/app/airtv/" {
+		t.Errorf("url = %q, want %q", entry.URL, "/app/airtv/")
 	}
 	if entry.AllUsers == nil || !*entry.AllUsers {
 		t.Errorf("allUsers must be true")

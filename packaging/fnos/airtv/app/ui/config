@@ -7,7 +7,7 @@
       "protocol": "",
       "gatewayPrefix": "/app/airtv",
       "gatewaySocket": "airtv.sock",
-      "url": "/app/airtv",
+      "url": "/app/airtv/",
       "allUsers": true
     }
   }

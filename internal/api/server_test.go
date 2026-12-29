@@ -257,11 +257,16 @@ func TestGatewayPrefixRouting(t *testing.T) {
 		t.Fatalf("HLS got code=%d path=%q", rec.Code, gotHLSPath)
 	}
 
-	// Exact prefix root delegates to WebHandler with "/".
+	// Bare prefix redirects to trailing slash; trailing slash delegates to WebHandler with "/".
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/app/airtv", nil))
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/app/airtv/" {
+		t.Fatalf("GET /app/airtv got code=%d location=%q, want 302 /app/airtv/", rec.Code, rec.Header().Get("Location"))
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/app/airtv/", nil))
 	if rec.Code != http.StatusOK || gotWebPath != "/" {
-		t.Fatalf("GET /app/airtv got code=%d webPath=%q", rec.Code, gotWebPath)
+		t.Fatalf("GET /app/airtv/ got code=%d webPath=%q", rec.Code, gotWebPath)
 	}
 
 	// Nil WHEP/HLS proxies return 503 stream_not_ready.
@@ -853,4 +858,69 @@ func TestServeUnixLifecycle(t *testing.T) {
 	if _, err := os.Lstat(sockPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("socket file still exists after shutdown: err=%v", err)
 	}
+}
+
+func TestGatewayPrefixRootRedirectsToTrailingSlash(t *testing.T) {
+	webCalled := false
+	h := New(Deps{
+		BasePrefix: "/app/airtv",
+		WebHandler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			webCalled = true
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok:" + r.URL.Path))
+		}),
+	})
+
+	// Bare /app/airtv must redirect to /app/airtv/ so relative ./app.css & ./app.js resolve inside /app/airtv/.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/app/airtv?foo=1", nil))
+	if rec.Code != http.StatusFound {
+		t.Fatalf("GET /app/airtv = %d, want 302", rec.Code)
+	}
+	if got := rec.Header().Get("Location"); got != "/app/airtv/?foo=1" {
+		t.Fatalf("Location = %q, want /app/airtv/?foo=1", got)
+	}
+	if webCalled {
+		t.Fatalf("WebHandler should not be called on bare /app/airtv redirect")
+	}
+
+	// Trailing-slash /app/airtv/ serves WebHandler at "/".
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/app/airtv/", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "ok:/" {
+		t.Fatalf("GET /app/airtv/ = %d %q, want 200 ok:/", rec.Code, rec.Body.String())
+	}
+
+	// Relative asset /app/airtv/app.css serves WebHandler at "/app.css".
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/app/airtv/app.css", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "ok:/app.css" {
+		t.Fatalf("GET /app/airtv/app.css = %d %q, want 200 ok:/app.css", rec.Code, rec.Body.String())
+	}
+}
+
+func TestOriginValidationAllowsForwardedHost(t *testing.T) {
+	h := New(Deps{
+		Control: func(context.Context, string) error { return nil },
+	})
+
+	// fnOS gateway proxying over unix socket may set Host=localhost while passing X-Forwarded-Host.
+	req := httptest.NewRequest(http.MethodPost, "/app/airtv/api/v1/service/start", nil)
+	req.Host = "localhost"
+	req.Header.Set("X-Forwarded-Host", "192.168.5.10:5666")
+	req.Header.Set("Origin", "http://192.168.5.10:5666")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST with matching X-Forwarded-Host = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Cross-origin attacker still rejected even when X-Forwarded-Host is set.
+	bad := httptest.NewRequest(http.MethodPost, "/app/airtv/api/v1/service/start", nil)
+	bad.Host = "localhost"
+	bad.Header.Set("X-Forwarded-Host", "192.168.5.10:5666")
+	bad.Header.Set("Origin", "https://evil.example")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, bad)
+	assertErrorJSON(t, rec, http.StatusForbidden, "forbidden_origin")
 }

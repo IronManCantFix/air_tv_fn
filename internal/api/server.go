@@ -165,12 +165,23 @@ func New(d Deps) http.Handler {
 }
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Redirect bare gateway prefix (e.g. GET /app/airtv -> /app/airtv/) so browser
+	// relative assets (./app.css, ./app.js, ./api/v1/...) resolve inside /app/airtv/.
+	if s.basePrefix != "" && r.URL.EscapedPath() == s.basePrefix && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		target := s.basePrefix + "/"
+		if r.URL.RawQuery != "" {
+			target += "?" + r.URL.RawQuery
+		}
+		http.Redirect(w, r, target, http.StatusFound)
+		return
+	}
+
 	req, strippedEscaped := s.stripGatewayPrefix(r)
 
 	// Enforce same-origin Origin checks on all state-mutating requests.
 	if isMutatingMethod(req.Method) {
 		if origin := strings.TrimSpace(req.Header.Get("Origin")); origin != "" {
-			if !isSameOriginHost(origin, req.Host) {
+			if !isSameOriginRequest(origin, req) {
 				writeError(w, http.StatusForbidden, "forbidden_origin", "拒绝跨源请求")
 				return
 			}
@@ -908,6 +919,19 @@ func isMutatingMethod(method string) bool {
 	default:
 		return false
 	}
+}
+
+func isSameOriginRequest(origin string, r *http.Request) bool {
+	if isSameOriginHost(origin, r.Host) {
+		return true
+	}
+	if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
+		first := strings.TrimSpace(strings.Split(xfh, ",")[0])
+		if isSameOriginHost(origin, first) {
+			return true
+		}
+	}
+	return false
 }
 
 func isSameOriginHost(origin, reqHost string) bool {
