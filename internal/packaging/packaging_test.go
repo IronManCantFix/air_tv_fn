@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -54,7 +55,6 @@ func TestManifest(t *testing.T) {
 	want := map[string]string{
 		"appname":               "airtv",
 		"display_name":          "AIR_TV",
-		"version":               "0.1.0",
 		"source":                "thirdparty",
 		"platform":              "x86",
 		"desktop_uidir":         "ui",
@@ -66,6 +66,10 @@ func TestManifest(t *testing.T) {
 		if got := kv[k]; got != wantVal {
 			t.Errorf("manifest %s = %q, want %q", k, got, wantVal)
 		}
+	}
+
+	if !regexp.MustCompile(`^\d+\.\d+\.\d+$`).MatchString(kv["version"]) {
+		t.Errorf("manifest version = %q, want MAJOR.MINOR.PATCH", kv["version"])
 	}
 
 	for _, requiredNonEmpty := range []string{"desc", "maintainer"} {

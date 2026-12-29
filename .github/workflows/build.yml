@@ -72,18 +72,26 @@ jobs:
       - name: Validate shell scripts syntax
         run: bash -n packaging/fnos/airtv/cmd/* scripts/*.sh
 
+      - name: Compute strictly incrementing package version
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            PKG_VERSION="${GITHUB_REF_NAME#v}"
+          else
+            BASE_VER="$(awk -F= '/^version=/{print $2; exit}' packaging/fnos/airtv/manifest)"
+            BASE_MAJOR_MINOR="$(printf '%s' "$BASE_VER" | awk -F. '{print $1 "." $2}')"
+            PKG_VERSION="${BASE_MAJOR_MINOR}.${GITHUB_RUN_NUMBER}"
+          fi
+          printf 'PKG_VERSION=%s\n' "$PKG_VERSION" >> "$GITHUB_ENV"
+          printf 'Computed package version: %s\n' "$PKG_VERSION"
+
       - name: Build static Linux amd64 binary
         run: |
           set -euo pipefail
           mkdir -p build
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-          else
-            VERSION="0.1.0-dev.${GITHUB_SHA:0:7}"
-          fi
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
             -trimpath \
-            -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${GITHUB_SHA}" \
+            -ldflags "-s -w -X main.version=${PKG_VERSION} -X main.commit=${GITHUB_SHA}" \
             -o build/airtv \
             ./cmd/airtv
 
@@ -93,7 +101,7 @@ jobs:
 
       - name: Build unsigned check FPK (non-release)
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        run: bash scripts/build-fnos.sh --unsigned
+        run: bash scripts/build-fnos.sh --unsigned --version "${PKG_VERSION}"
 
       - name: Upload unsigned non-release FPK artifact
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
@@ -252,6 +260,15 @@ jobs:
           } > "$NOTES_FILE"
 
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            # For rolling preview release, prune previous versioned .fpk/.sha256 assets so only the newest build remains.
+            if [[ "${RELEASE_TAG}" == "preview" ]]; then
+              OLD_ASSETS="$(gh release view "${RELEASE_TAG}" --json assets --jq '.assets[].name' || true)"
+              for old in $OLD_ASSETS; do
+                if [[ "$old" != "$(basename "$FPK_FILE")" && "$old" != "$(basename "$SHA_FILE")" ]]; then
+                  gh release delete-asset "${RELEASE_TAG}" "$old" --yes || true
+                fi
+              done
+            fi
             gh release upload "${RELEASE_TAG}" "$FPK_FILE" "$SHA_FILE" --clobber
             if [[ "${IS_PRERELEASE}" == "true" ]]; then
               gh release edit "${RELEASE_TAG}" \

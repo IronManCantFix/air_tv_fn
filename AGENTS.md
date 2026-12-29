@@ -153,7 +153,8 @@ packaging/fnos/airtv/
 - `appname=airtv`，`display_name=AIR_TV`，`source=thirdparty`，`desktop_uidir=ui`，`desktop_applaunchname=airtv.main`。
 - 以专用包用户运行（`config/privilege` 使用 `run-as=package`），不申请 root、USB、视频设备等不必要权限。
 - 需要用户看到和管理的截图使用 `config/resource` 的 `data-share` 声明 `airtv/screenshots`；除此之外不声明无关资源。
-- 通过 fnOS 统一网关接入桌面：`app/ui/config` 中使用 `type=iframe`，`gatewayPrefix=/app/airtv`，`gatewaySocket=airtv.sock`，`url=/app/airtv`。生产服务监听该 Unix Socket，不开放固定 TCP 端口，因此 manifest 不声明 `service_port`，设置 `checkport=false`。网关的入口配置和 Socket 名称必须保持版本间稳定。
+- 通过 fnOS 统一网关接入桌面：`app/ui/config` 中使用 `type=iframe`，`gatewayPrefix=/app/airtv`，`gatewaySocket=airtv.sock`，`url=/app/airtv/`（末尾带 `/` 确保相对路径静态资源与 API 落在 `/app/airtv/` 下，后端对无斜杠 `/app/airtv` 自动 302 跳转）。生产服务监听该 Unix Socket，不开放固定 TCP 端口，因此 manifest 不声明 `service_port`，设置 `checkport=false`。网关的入口配置和 Socket 名称必须保持版本间稳定。
+- **每次打包版本号必须严格递增（+1）**：飞牛 fnOS 应用中心直接覆盖升级已安装应用时要求新包 `manifest` 的 `version` 严格高于当前已安装版本。每次打包必须使用三段数字版本号 `MAJOR.MINOR.PATCH`（如 `0.1.0` → `0.1.1` → `0.1.2`）并严格递增，不得复用相同版本号，否则用户无法直接更新。
 - **网关前缀与 Socket 权限**：Go HTTP 服务必须兼容统一网关保留 `/app/airtv` 前缀转发的场景（同时支持本地开发无前缀访问），前端静态资源和 API 请求统一使用相对路径；`airtv.sock` 权限必须允许 fnOS 统一网关进程连接（不能盲目设为仅包用户可读的 `0600` 导致 502，需在目标 fnOS 确认网关属组/最小权限策略）。
 - 用户已明确不限制使用范围：桌面入口使用 `allUsers=true`，所有能登录 fnOS 的用户均可打开 AIR_TV 并使用采集与遥控功能。不要额外增加管理员校验或角色限制；未登录请求仍由 fnOS 网关拦截。需要时可在日志中记录 fnOS 转发的 `X-Trim-Username`，但不能把用户 ID 当作业务权限边界。
 - `cmd/main` 只负责 `start|stop|status`，status 未运行时退出码为 3；不得使用宽泛的 `pkill`。启动失败时把简短、可操作的信息写入 `TRIM_TEMP_LOGFILE`。
@@ -253,10 +254,10 @@ packaging/fnos/airtv/
 
 1. **准备/锁定**：固定 Go、fnpack、scrcpy-server、ADB platform-tools、FFmpeg、MediaMTX 版本；校验官方下载源的 SHA-256；许可证文件随产物保留。禁止使用 `latest` URL 或未经校验的二进制。
 2. **检查与测试**：gofmt 检查、`go vet ./...`、`go test ./...`；对核心并发/状态逻辑运行 race 测试（Linux 上）；前端若采用需要构建的资产，还要在流水线内构建并检查产物。
-3. **编译**：`CGO_ENABLED=0`，为声明的架构构建；注入版本号（tag）和 git commit；产物必须可执行且可复现。
+3. **编译与版本递增**：`CGO_ENABLED=0`，为声明的架构构建；每次打包版本号必须严格 +1（`main` 分支与手动构建自动使用 `<manifest主次版本>.<GITHUB_RUN_NUMBER>`，如 `0.1.5` → `0.1.6`；`v*` tag 发布使用高于上一版本的语义化版本号），并将同一版本号与 git commit 注入 Go `main.version` / `main.commit` 及打包后的 `manifest`，确保飞牛应用中心可直接覆盖更新。
 4. **组装与打包**：流水线把 Go 二进制、第三方二进制、scrcpy-server.jar 和前端资源放入 fnOS 打包目录，使用官方 `fnpack` 生成 FPK；检查包内文件、权限、manifest、JSON 和许可证。
-5. **签名**：release 使用受保护的 CI secret 中的 fnpack 开发者证书/私钥签名；PR 可使用无签名包但必须明确标记为非发布产物。禁止把私钥写入仓库或日志。
-6. **发布**：仅推送语义化版本 tag（如 `v0.1.0`）时创建签名 FPK、校验和与 release 说明；发布前 CI 必须通过构建与包检查。真实电视/fnOS 安装验收仍需人工完成并记录，不得用 CI 绿灯冒充实机通过。
+5. **签名**：正式 release 使用受保护的 CI secret（`FNPACK_CERT` / `FNPACK_KEY`）中的 fnpack 开发者证书/私钥签名；PR 与 `main` 预发布（以及未配置证书时的测试 tag）使用无签名包并明确标记。禁止把私钥写入仓库或日志。
+6. **发布**：推送 `main`（或 `workflow_dispatch`）自动更新 GitHub Pre-release `preview`（清理旧版本 FPK 附件，保留最新递增版本 `.fpk` 与 `.sha256`）；推送语义化版本 tag（如 `v0.2.0`）创建对应版本 Release。真实电视/fnOS 安装验收仍需人工完成并记录，不得用 CI 绿灯冒充实机通过。
 
 执行要求：
 
