@@ -22,6 +22,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    outputs:
+      pkg_version: ${{ steps.version.outputs.pkg_version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -73,6 +75,7 @@ jobs:
         run: bash -n packaging/fnos/airtv/cmd/* scripts/*.sh
 
       - name: Compute strictly incrementing package version
+        id: version
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
@@ -83,6 +86,7 @@ jobs:
             PKG_VERSION="${BASE_MAJOR_MINOR}.${GITHUB_RUN_NUMBER}"
           fi
           printf 'PKG_VERSION=%s\n' "$PKG_VERSION" >> "$GITHUB_ENV"
+          printf 'pkg_version=%s\n' "$PKG_VERSION" >> "$GITHUB_OUTPUT"
           printf 'Computed package version: %s\n' "$PKG_VERSION"
 
       - name: Build static Linux amd64 binary
@@ -99,18 +103,18 @@ jobs:
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         run: bash scripts/fetch-third-party.sh
 
-      - name: Build unsigned check FPK (non-release)
+      - name: Build unsigned FPK package
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         run: bash scripts/build-fnos.sh --unsigned --version "${PKG_VERSION}"
 
-      - name: Upload unsigned non-release FPK artifact
+      - name: Upload FPK build artifact
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: airtv-unsigned-nonrelease-x86_64-${{ github.sha }}
-          path: dist/*-unsigned-nonrelease.fpk*
+          name: airtv-v${{ steps.version.outputs.pkg_version }}-x86_64-${{ github.sha }}
+          path: dist/airtv-*-x86_64*.fpk*
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
 
   release:
     name: Publish GitHub Release (fnOS x86_64)
@@ -119,15 +123,19 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+    env:
+      PKG_VERSION: ${{ needs.build.outputs.pkg_version }}
     steps:
-      - name: Checkout repository
+      - name: Checkout full git history for changelog generation
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
 
-      - name: Download unsigned FPK from build job (branch/manual preview)
+      - name: Download FPK from build job (branch/manual build)
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
         with:
-          name: airtv-unsigned-nonrelease-x86_64-${{ github.sha }}
+          name: airtv-v${{ needs.build.outputs.pkg_version }}-x86_64-${{ github.sha }}
           path: dist
 
       - name: Verify pinned versions and workflow invariants (tag release)
@@ -154,10 +162,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build
-          VERSION="${GITHUB_REF_NAME#v}"
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
             -trimpath \
-            -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${GITHUB_SHA}" \
+            -ldflags "-s -w -X main.version=${PKG_VERSION} -X main.commit=${GITHUB_SHA}" \
             -o build/airtv \
             ./cmd/airtv
 
@@ -165,7 +172,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: bash scripts/fetch-third-party.sh
 
-      - name: Build FPK with fnpack (tag release)
+      - name: Build FPK with fnpack (tag release or signed build)
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           FNPACK_CERT: ${{ secrets.FNPACK_CERT }}
@@ -197,15 +204,14 @@ jobs:
 
             bash scripts/build-fnos.sh \
               --sign \
-              --version "${GITHUB_REF_NAME}" \
+              --version "${PKG_VERSION}" \
               --cert "${SIGN_DIR}/developer.crt" \
               --key "${SIGN_DIR}/developer.key"
             printf 'RELEASE_SIGNED=true\n' >> "$GITHUB_ENV"
           else
-            printf 'WARNING: FNPACK_CERT / FNPACK_KEY not configured; building unsigned pre-release FPK\n'
             bash scripts/build-fnos.sh \
               --unsigned \
-              --version "${GITHUB_REF_NAME}"
+              --version "${PKG_VERSION}"
             printf 'RELEASE_SIGNED=false\n' >> "$GITHUB_ENV"
           fi
 
@@ -213,12 +219,12 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: airtv-release-${{ github.ref_name }}-x86_64
+          name: airtv-v${{ needs.build.outputs.pkg_version }}-x86_64
           path: dist/airtv-*-x86_64*.fpk*
           if-no-files-found: error
           retention-days: 90
 
-      - name: Publish GitHub Release
+      - name: Publish GitHub Release with detailed changelog
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -229,70 +235,109 @@ jobs:
             exit 1
           fi
           SHA_FILE="${FPK_FILE}.sha256"
+          FPK_SIZE_MB="$(awk -v b="$(stat -c%s "$FPK_FILE")" 'BEGIN { printf "%.2f MB", b / 1048576 }')"
 
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             RELEASE_TAG="${GITHUB_REF_NAME}"
-            if [[ "${RELEASE_SIGNED:-false}" == "true" ]]; then
-              RELEASE_TITLE="AIR_TV ${GITHUB_REF_NAME}"
-              IS_PRERELEASE="false"
-              SIGN_NOTE="已使用开发者证书签名（Signed FPK）。"
-            else
-              RELEASE_TITLE="AIR_TV ${GITHUB_REF_NAME} (Unsigned)"
-              IS_PRERELEASE="true"
-              SIGN_NOTE="未配置 FNPACK_CERT / FNPACK_KEY Secret，当前为无签名预发布包（仅供测试验证）。"
-            fi
           else
-            RELEASE_TAG="preview"
-            RELEASE_TITLE="AIR_TV Preview (main)"
-            IS_PRERELEASE="true"
-            SIGN_NOTE="由 main 分支自动构建的无签名预发布包（仅供真机预检与测试，正式签名版请通过 v* 标签发布）。"
+            RELEASE_TAG="v${PKG_VERSION}"
+          fi
+          RELEASE_TITLE="AIR_TV ${RELEASE_TAG}"
+
+          if [[ "${RELEASE_SIGNED:-false}" == "true" ]]; then
+            SIGN_NOTE="已使用飞牛开发者证书签名（Signed FPK）"
+          else
+            SIGN_NOTE="无签名第三方安装包（未配置 FNPACK_CERT/FNPACK_KEY，飞牛应用中心手动安装即可覆盖升级）"
+          fi
+
+          # Find the most recent previous v* tag (excluding the current tag) to build accurate release notes.
+          PREV_TAG="$(git tag --list 'v*' --sort=-v:refname | grep -Fxv "${RELEASE_TAG}" | head -n 1 || true)"
+          if [[ -n "$PREV_TAG" ]]; then
+            LOG_RANGE="${PREV_TAG}..${GITHUB_SHA}"
+          else
+            LOG_RANGE="${GITHUB_SHA}"
           fi
 
           NOTES_FILE="$(mktemp)"
           trap 'rm -f "$NOTES_FILE"' EXIT
-          {
-            printf '## %s (fnOS x86_64)\n\n' "${RELEASE_TITLE}"
-            printf -- '- **Commit**: `%s`\n' "${GITHUB_SHA}"
-            printf -- '- **Package**: `%s`\n' "$(basename "$FPK_FILE")"
-            printf -- '- **SHA-256**: `%s`\n' "$(awk '{print $1}' "$SHA_FILE")"
-            printf -- '- **签名状态**: %s\n\n' "${SIGN_NOTE}"
-            printf '> Note: CI 自动完成测试与打包；飞牛 NAS 安装、安卓电视 Phase 0 预检、浏览器 WebRTC 播放与 Home Assistant 实机联调需按文档逐项真机验收。\n'
-          } > "$NOTES_FILE"
+
+          python3 - "$NOTES_FILE" "$RELEASE_TAG" "$PREV_TAG" "$LOG_RANGE" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$(basename "$FPK_FILE")" "$FPK_SIZE_MB" "$(awk '{print $1}' "$SHA_FILE")" "$SIGN_NOTE" <<'PY'
+          import subprocess
+          import sys
+
+          notes_path, tag, prev_tag, log_range, repo, sha, pkg_name, pkg_size, pkg_sha, sign_note = sys.argv[1:11]
+
+          raw = subprocess.check_output(
+              ["git", "log", "--no-merges", "--format=%h%x1f%s", log_range],
+              text=True,
+          ).splitlines()
+
+          feats, fixes, builds, docs, others = [], [], [], [], []
+          for line in raw:
+              if "\x1f" not in line:
+                  continue
+              h, subj = line.split("\x1f", 1)
+              low = subj.lower()
+              entry = f"- {subj} (`{h}`)"
+              if low.startswith("feat"):
+                  feats.append(entry)
+              elif low.startswith("fix"):
+                  fixes.append(entry)
+              elif low.startswith(("ci", "build", "test")):
+                  builds.append(entry)
+              elif low.startswith("docs"):
+                  docs.append(entry)
+              else:
+                  others.append(entry)
+
+          sections = []
+          sections.append(f"## AIR_TV {tag}（fnOS x86_64）\n")
+          sections.append("### 更新内容\n")
+
+          has_items = False
+          for heading, items in [
+              ("#### ✨ 新功能", feats),
+              ("#### 🐛 问题修复", fixes),
+              ("#### 📦 构建、流水线与测试", builds),
+              ("#### 📝 文档更新", docs),
+              ("#### 🔧 其他变更", others),
+          ]:
+              if items:
+                  has_items = True
+                  sections.append(heading)
+                  sections.extend(items)
+                  sections.append("")
+
+          if not has_items:
+              sections.append(f"- 同步提交 `{sha[:7]}` 构建发布。\n")
+
+          sections.append("### 📦 安装包信息\n")
+          sections.append(f"- **版本号**：`{tag}`（飞牛应用中心可直接覆盖升级旧版本，配置与截图自动保留）")
+          sections.append(f"- **提交**：`{sha}`")
+          sections.append(f"- **文件名**：`{pkg_name}`（{pkg_size}）")
+          sections.append(f"- **SHA-256**：`{pkg_sha}`")
+          sections.append(f"- **签名状态**：{sign_note}\n")
+
+          if prev_tag:
+              sections.append(f"**完整变更对比**：https://github.com/{repo}/compare/{prev_tag}...{tag}\n")
+
+          with open(notes_path, "w", encoding="utf-8") as f:
+              f.write("\n".join(sections))
+          PY
 
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            # For rolling preview release, prune previous versioned .fpk/.sha256 assets so only the newest build remains.
-            if [[ "${RELEASE_TAG}" == "preview" ]]; then
-              OLD_ASSETS="$(gh release view "${RELEASE_TAG}" --json assets --jq '.assets[].name' || true)"
-              for old in $OLD_ASSETS; do
-                if [[ "$old" != "$(basename "$FPK_FILE")" && "$old" != "$(basename "$SHA_FILE")" ]]; then
-                  gh release delete-asset "${RELEASE_TAG}" "$old" --yes || true
-                fi
-              done
-            fi
             gh release upload "${RELEASE_TAG}" "$FPK_FILE" "$SHA_FILE" --clobber
-            if [[ "${IS_PRERELEASE}" == "true" ]]; then
-              gh release edit "${RELEASE_TAG}" \
-                --title "${RELEASE_TITLE}" \
-                --target "${GITHUB_SHA}" \
-                --prerelease \
-                --notes-file "$NOTES_FILE"
-            else
-              gh release edit "${RELEASE_TAG}" \
-                --title "${RELEASE_TITLE}" \
-                --target "${GITHUB_SHA}" \
-                --prerelease=false \
-                --notes-file "$NOTES_FILE"
-            fi
-          else
-            CREATE_ARGS=(
-              release create "${RELEASE_TAG}"
-              "$FPK_FILE" "$SHA_FILE"
-              --title "${RELEASE_TITLE}"
-              --target "${GITHUB_SHA}"
+            gh release edit "${RELEASE_TAG}" \
+              --title "${RELEASE_TITLE}" \
+              --target "${GITHUB_SHA}" \
+              --prerelease=false \
+              --latest \
               --notes-file "$NOTES_FILE"
-            )
-            if [[ "${IS_PRERELEASE}" == "true" ]]; then
-              CREATE_ARGS+=(--prerelease)
-            fi
-            gh "${CREATE_ARGS[@]}"
+          else
+            gh release create "${RELEASE_TAG}" \
+              "$FPK_FILE" "$SHA_FILE" \
+              --title "${RELEASE_TITLE}" \
+              --target "${GITHUB_SHA}" \
+              --latest \
+              --notes-file "$NOTES_FILE"
           fi

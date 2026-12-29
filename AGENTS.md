@@ -257,7 +257,7 @@ packaging/fnos/airtv/
 3. **编译与版本递增**：`CGO_ENABLED=0`，为声明的架构构建；每次打包版本号必须严格 +1（`main` 分支与手动构建自动使用 `<manifest主次版本>.<GITHUB_RUN_NUMBER>`，如 `0.1.5` → `0.1.6`；`v*` tag 发布使用高于上一版本的语义化版本号），并将同一版本号与 git commit 注入 Go `main.version` / `main.commit` 及打包后的 `manifest`，确保飞牛应用中心可直接覆盖更新。
 4. **组装与打包**：流水线把 Go 二进制、第三方二进制、scrcpy-server.jar 和前端资源放入 fnOS 打包目录，使用官方 `fnpack` 生成 FPK；检查包内文件、权限、manifest、JSON 和许可证。
 5. **签名**：正式 release 使用受保护的 CI secret（`FNPACK_CERT` / `FNPACK_KEY`）中的 fnpack 开发者证书/私钥签名；PR 与 `main` 预发布（以及未配置证书时的测试 tag）使用无签名包并明确标记。禁止把私钥写入仓库或日志。
-6. **发布**：推送 `main`（或 `workflow_dispatch`）自动更新 GitHub Pre-release `preview`（清理旧版本 FPK 附件，保留最新递增版本 `.fpk` 与 `.sha256`）；推送语义化版本 tag（如 `v0.2.0`）创建对应版本 Release。真实电视/fnOS 安装验收仍需人工完成并记录，不得用 CI 绿灯冒充实机通过。
+6. **发布**：推送 `main`（或 `workflow_dispatch` / 语义化 `v*` tag）直接发布正式 GitHub Release（`v<PKG_VERSION>`，标为 `Latest`，不再发 `Pre-release`），自动基于上一个 `v*` 标签生成分类更新日志并附带 `.fpk`、`.sha256` 与完整变更对比链接。真实电视/fnOS 安装验收仍需人工完成并记录，不得用 CI 绿灯冒充实机通过。
 
 执行要求：
 

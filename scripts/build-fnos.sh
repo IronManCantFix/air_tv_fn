@@ -346,7 +346,7 @@ if [[ "$MODE" == "unsigned" ]]; then
     printf 'ERROR: fnpack build does not advertise --nosign; output of `fnpack build --help`:\n%s\n' "$FNPACK_HELP" >&2
     exit 1
   fi
-  OUTPUT_NAME="airtv-${PKG_VERSION}-x86_64-unsigned-nonrelease.fpk"
+  OUTPUT_NAME="airtv-${PKG_VERSION}-x86_64-unsigned.fpk"
 else
   if printf '%s' "$FNPACK_HELP" | grep -q -- '--key' && printf '%s' "$FNPACK_HELP" | grep -q -- '--cert'; then
     FNPACK_ARGS+=("--key" "$KEY_FILE" "--cert" "$CERT_FILE")
