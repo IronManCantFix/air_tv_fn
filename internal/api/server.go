@@ -310,6 +310,7 @@ func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		if !decodeJSONBody(w, r, &req, false) {
 			return
 		}
+		req.Remote.HAURL = config.NormalizeHAURL(req.Remote.HAURL)
 		cfg := config.Config{
 			SchemaVersion: req.SchemaVersion,
 			Device:        req.Device,
@@ -639,14 +640,12 @@ func (s *server) handleRemoteConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	patch.HABaseURL = strings.TrimSpace(patch.HABaseURL)
+	patch.HABaseURL = config.NormalizeHAURL(patch.HABaseURL)
 	if patch.HABaseURL != "" {
 		tmp := config.Default()
 		tmp.Remote.HAURL = patch.HABaseURL
-		// Allow loopback here so tests using local fake HA can pass through to
-		// UpdateRemoteConfig, where production config.Save enforces LAN-only rules.
-		if err := tmp.ValidateWithOptions(config.ValidateOptions{AllowLoopbackHA: true}); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_remote_config", "Home Assistant 地址无效")
+		if err := tmp.Validate(); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_remote_config", "Home Assistant 地址无效：请填写本机（如 http://127.0.0.1:8123）或局域网地址，不支持公网地址或路径后缀")
 			return
 		}
 	}

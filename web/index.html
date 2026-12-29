@@ -8,258 +8,210 @@
 </head>
 <body>
   <div class="app-shell">
-    <header id="status-bar" class="status-bar" aria-label="系统状态栏">
-      <div class="brand-group">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="2" y="4" width="20" height="14" rx="2"></rect>
-            <path d="M8 21h8"></path>
-            <path d="M12 18v3"></path>
-          </svg>
-        </span>
-        <span class="brand-name">AIR_TV</span>
-        <span class="divider" aria-hidden="true"></span>
-        <span id="status-device" class="status-meta">未配置电视</span>
-      </div>
+    <!-- Compact Top Bar -->
+    <header id="status-bar" class="topbar" aria-label="系统状态栏">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="4" width="20" height="14" rx="2.5"></rect>
+              <path d="M8 21h8"></path>
+              <path d="M12 18v3"></path>
+            </svg>
+          </span>
+          <span class="brand-name">AIR_TV</span>
+        </div>
 
-      <div class="status-metrics">
         <span id="status-badge" class="status-badge" data-tone="neutral">
           <span class="status-dot" aria-hidden="true"></span>
           <span id="status-text">状态未知</span>
         </span>
-        <span id="status-capture" class="status-pill">--</span>
-        <span id="status-version" class="status-version">v--</span>
+
+        <span id="status-device" class="meta-pill">未配置电视</span>
+        <span id="status-capture" class="meta-pill meta-pill-mono">--</span>
+      </div>
+
+      <div class="topbar-actions" role="toolbar" aria-label="主工具栏">
+        <button type="button" id="btn-take-screenshot" class="btn btn-ghost" aria-label="手动截图">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
+            <circle cx="12" cy="13" r="4"></circle>
+          </svg>
+          <span class="btn-text">截图</span>
+        </button>
+
+        <button type="button" id="btn-open-screenshots" class="btn btn-ghost" aria-label="查看历史截图">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+            <circle cx="8.5" cy="8.5" r="1.5"></circle>
+            <polyline points="21 15 16 10 5 21"></polyline>
+          </svg>
+          <span class="btn-text">历史截图</span>
+        </button>
+
+        <button type="button" id="btn-remote-drawer" class="btn btn-ghost" aria-label="显示或隐藏遥控器" aria-expanded="true">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="6" y="2" width="12" height="20" rx="3"></rect>
+            <circle cx="12" cy="8" r="1.5"></circle>
+            <path d="M10 14h4"></path>
+            <path d="M12 12v4"></path>
+          </svg>
+          <span class="btn-text">遥控器</span>
+        </button>
+
+        <button type="button" id="btn-open-settings" class="btn btn-primary" aria-label="打开设置">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+          <span class="btn-text">设置</span>
+        </button>
       </div>
     </header>
 
+    <!-- Main Cinema Workspace -->
     <main class="workspace">
-      <div class="primary-column">
-        <section id="video-section" class="card video-panel" aria-label="实时电视画面">
-          <div class="panel-header">
-            <div class="panel-title-row">
-              <h1 class="panel-title">实时画面</h1>
-              <span id="stream-mode-badge" class="stream-mode-badge">未连接</span>
-            </div>
-            <div class="video-toolbar" role="toolbar" aria-label="画面操作工具栏">
-              <button type="button" id="btn-refresh-player" class="btn btn-secondary" aria-label="刷新播放器">
-                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
-                  <polyline points="21 3 21 9 15 9"></polyline>
+      <!-- Centerpiece Video Player -->
+      <section id="video-section" class="cinema-panel" aria-label="实时电视画面">
+        <div id="video-stage" class="video-stage">
+          <video id="tv-video" class="tv-video" autoplay playsinline muted></video>
+
+          <!-- Centered Status Overlay when not playing -->
+          <div id="video-overlay" class="video-overlay" role="status" aria-live="polite">
+            <div class="overlay-card" id="video-overlay-card" data-tone="neutral">
+              <div class="overlay-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="2" y="4" width="20" height="14" rx="2.5"></rect>
+                  <path d="M8 21h8"></path>
+                  <path d="M12 18v3"></path>
                 </svg>
-                <span>刷新播放器</span>
-              </button>
-              <button type="button" id="btn-take-screenshot" class="btn btn-secondary" aria-label="截取当前画面">
-                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
-                  <circle cx="12" cy="13" r="4"></circle>
-                </svg>
-                <span>截图</span>
-              </button>
-              <button type="button" id="btn-open-screenshots" class="btn btn-secondary" aria-label="查看历史截图">
-                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="3" y="3" width="18" height="18" rx="2"></rect>
-                  <circle cx="8.5" cy="8.5" r="1.5"></circle>
-                  <polyline points="21 15 16 10 5 21"></polyline>
-                </svg>
-                <span>历史截图</span>
-              </button>
-              <button type="button" id="btn-theater" class="btn btn-secondary" aria-label="切换剧场模式" aria-pressed="false">
-                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="2" y="5" width="20" height="14" rx="2"></rect>
-                  <line x1="6" y1="9" x2="6" y2="15"></line>
-                  <line x1="18" y1="9" x2="18" y2="15"></line>
-                </svg>
-                <span>剧场</span>
-              </button>
-              <button type="button" id="btn-fullscreen" class="btn btn-secondary" aria-label="全屏观看">
-                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="15 3 21 3 21 9"></polyline>
-                  <polyline points="9 21 3 21 3 15"></polyline>
-                  <line x1="21" y1="3" x2="14" y2="10"></line>
-                  <line x1="3" y1="21" x2="10" y2="14"></line>
-                </svg>
-                <span>全屏</span>
-              </button>
-              <button type="button" id="btn-remote-drawer" class="btn btn-secondary btn-remote-toggle" aria-label="打开或关闭遥控器" aria-expanded="false">
-                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="7" y="2" width="10" height="20" rx="3"></rect>
-                  <circle cx="12" cy="8" r="1.5"></circle>
-                  <circle cx="12" cy="14" r="2"></circle>
-                </svg>
-                <span>遥控器</span>
-              </button>
+              </div>
+              <p id="video-overlay-title" class="overlay-title">等待状态同步</p>
+              <p id="video-overlay-detail" class="overlay-detail">正在读取采集状态，请稍候。</p>
+              <div class="overlay-actions">
+                <button type="button" id="btn-overlay-retry" class="btn btn-primary" hidden>刷新播放器</button>
+                <button type="button" id="btn-overlay-settings" class="btn btn-secondary" hidden>打开设置</button>
+              </div>
             </div>
           </div>
 
-          <div id="video-stage" class="video-stage">
-            <video id="tv-video" class="tv-video" autoplay muted playsinline></video>
+          <!-- Floating Actions in Theater / Fullscreen Mode -->
+          <div class="stage-floating-actions">
+            <button type="button" id="btn-stage-remote" class="btn btn-overlay" aria-label="打开遥控器">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="6" y="2" width="12" height="20" rx="3"></rect>
+                <circle cx="12" cy="8" r="1.5"></circle>
+                <path d="M10 14h4"></path>
+                <path d="M12 12v4"></path>
+              </svg>
+              <span>遥控器</span>
+            </button>
+            <button type="button" id="btn-stage-exit" class="btn btn-overlay" aria-label="退出剧场模式">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="18" y1="6" x2="6" y2="18"></line>
+                <line x1="6" y1="6" x2="18" y2="18"></line>
+              </svg>
+              <span>退出</span>
+            </button>
+          </div>
+        </div>
 
-            <div id="video-overlay" class="video-overlay">
-              <div class="overlay-card" data-tone="neutral" id="video-overlay-card">
-                <div class="overlay-title" id="video-overlay-title">等待状态同步</div>
-                <p class="overlay-detail" id="video-overlay-detail">正在读取采集状态，请稍候。</p>
-                <div class="overlay-actions">
-                  <button type="button" id="btn-overlay-retry" class="btn btn-primary" hidden>刷新播放器</button>
-                </div>
-              </div>
-            </div>
-
-            <div class="stage-corner-controls" aria-label="剧场与全屏控制">
-              <button type="button" id="btn-stage-remote" class="btn btn-secondary" aria-label="打开遥控器抽屉">
-                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="7" y="2" width="10" height="20" rx="3"></rect>
-                  <circle cx="12" cy="8" r="1.5"></circle>
-                  <circle cx="12" cy="14" r="2"></circle>
-                </svg>
-                <span>遥控器</span>
-              </button>
-              <button type="button" id="btn-stage-exit" class="btn btn-secondary" aria-label="退出剧场或全屏模式">
-                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <line x1="18" y1="6" x2="6" y2="18"></line>
-                  <line x1="6" y1="6" x2="18" y2="18"></line>
-                </svg>
-                <span>退出</span>
-              </button>
-            </div>
+        <!-- Slim Player Footer Bar -->
+        <div class="player-bar">
+          <div class="player-bar-left">
+            <span id="stream-mode-badge" class="stream-mode-badge">未连接</span>
+            <div id="video-feedback" class="inline-feedback" aria-live="polite" hidden></div>
+            <div id="video-alert" class="inline-alert" role="alert" hidden></div>
           </div>
 
-          <div id="video-feedback" class="inline-feedback" aria-live="polite" hidden></div>
-          <div id="video-alert" class="inline-alert" role="alert" hidden></div>
-        </section>
+          <div class="player-bar-right" role="toolbar" aria-label="播放器控制">
+            <button type="button" id="btn-refresh-player" class="btn btn-subtle" aria-label="刷新播放器">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+                <polyline points="21 3 21 9 15 9"></polyline>
+              </svg>
+              <span>刷新画面</span>
+            </button>
 
-        <section id="settings-section" class="card settings-panel" aria-label="采集与遥控设置">
-          <div class="panel-header">
-            <h2 class="panel-title">设置</h2>
-            <p class="panel-subtitle">修改电视或采集参数将受控重启采集管线；修改 Home Assistant 配置不影响视频流。</p>
+            <button type="button" id="btn-theater" class="btn btn-subtle" aria-label="切换剧场模式" aria-pressed="false">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="5" width="20" height="14" rx="2"></rect>
+                <line x1="6" y1="9" x2="6" y2="15"></line>
+                <line x1="18" y1="9" x2="18" y2="15"></line>
+              </svg>
+              <span>剧场</span>
+            </button>
+
+            <button type="button" id="btn-fullscreen" class="btn btn-subtle" aria-label="全屏观看">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="15 3 21 3 21 9"></polyline>
+                <polyline points="9 21 3 21 3 15"></polyline>
+                <line x1="21" y1="3" x2="14" y2="10"></line>
+                <line x1="3" y1="21" x2="10" y2="14"></line>
+              </svg>
+              <span>全屏</span>
+            </button>
           </div>
+        </div>
+      </section>
 
-          <div class="settings-grid">
-            <form id="capture-settings-form" class="settings-group" novalidate>
-              <h3 class="group-title">电视连接与采集</h3>
-
-              <div class="form-row-2">
-                <label class="field">
-                  <span class="field-label">电视 IP（局域网）</span>
-                  <input id="input-tv-ip" name="tv_ip" type="text" inputmode="decimal" autocomplete="off" placeholder="例如 192.168.5.20">
-                </label>
-                <label class="field">
-                  <span class="field-label">ADB 端口</span>
-                  <input id="input-adb-port" name="adb_port" type="number" min="1" max="65535" value="5555">
-                </label>
-              </div>
-
-              <div class="form-row-3">
-                <label class="field">
-                  <span class="field-label">分辨率</span>
-                  <select id="select-resolution" name="resolution">
-                    <option value="720P">720P</option>
-                    <option value="1080P" selected>1080P</option>
-                    <option value="4K">4K</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span class="field-label">帧率</span>
-                  <select id="select-fps" name="fps">
-                    <option value="15">15 FPS</option>
-                    <option value="25">25 FPS</option>
-                    <option value="30" selected>30 FPS</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span class="field-label">码率（Mbps）</span>
-                  <input id="input-bitrate" name="bitrate_mbps" type="number" min="2" max="12" value="4">
-                </label>
-              </div>
-
-              <div class="button-row">
-                <button type="submit" id="btn-save-config" class="btn btn-primary">保存采集配置</button>
-                <button type="button" id="btn-test-device" class="btn btn-secondary">测试电视连接</button>
-              </div>
-
-              <div class="pipeline-controls" aria-label="采集管线控制">
-                <span class="field-label">采集管线控制（仅控制采集，不停止 fnOS 应用进程）</span>
-                <div class="button-row">
-                  <button type="button" id="btn-service-start" class="btn btn-secondary">启动采集</button>
-                  <button type="button" id="btn-service-stop" class="btn btn-secondary">停止采集</button>
-                  <button type="button" id="btn-service-restart" class="btn btn-secondary">重启采集</button>
-                </div>
-              </div>
-
-              <div id="capture-feedback" class="inline-feedback" aria-live="polite" hidden></div>
-              <div id="capture-error" class="inline-alert" role="alert" hidden></div>
-            </form>
-
-            <form id="ha-settings-form" class="settings-group" novalidate>
-              <h3 class="group-title">电视遥控 / Home Assistant</h3>
-
-              <label class="field">
-                <span class="field-label">HA 地址</span>
-                <input id="input-ha-url" name="ha_base_url" type="text" autocomplete="off" placeholder="局域网地址与端口，如 192.168.5.100:8123">
-              </label>
-
-              <label class="field">
-                <span class="field-label">访问令牌</span>
-                <input id="input-ha-token" name="ha_token" type="password" autocomplete="new-password" placeholder="填写 Home Assistant 长期访问令牌">
-              </label>
-
-              <p class="field-hint">遥控通过 Home Assistant（xiaomi_miot）驱动小爱音箱 Pro 红外，依赖米家云；红外只能发送，不能确认电视是否收到。</p>
-
-              <div class="button-row">
-                <button type="submit" id="btn-save-ha" class="btn btn-primary">保存 HA 配置</button>
-                <button type="button" id="btn-test-ha" class="btn btn-secondary">测试 HA 连接</button>
-              </div>
-
-              <div id="ha-feedback" class="inline-feedback" aria-live="polite" hidden></div>
-              <div id="ha-error" class="inline-alert" role="alert" hidden></div>
-            </form>
-          </div>
-        </section>
-      </div>
-
-      <aside id="remote-section" class="card remote-panel" aria-label="电视遥控器">
-        <div class="panel-header remote-header">
-          <div class="panel-title-row">
-            <h2 class="panel-title">遥控器</h2>
+      <!-- Right Tactile Remote Dock -->
+      <aside id="remote-section" class="remote-dock" aria-label="电视遥控器">
+        <div class="remote-header">
+          <div class="remote-title-group">
+            <h2 class="remote-title">电视遥控</h2>
             <span class="remote-tag">红外 · 无状态</span>
           </div>
-          <button type="button" id="btn-close-remote" class="btn btn-secondary btn-icon-close" aria-label="关闭遥控器面板">
-            <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <button type="button" id="btn-close-remote" class="icon-close-btn" aria-label="收起遥控器">
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <line x1="18" y1="6" x2="6" y2="18"></line>
               <line x1="6" y1="6" x2="18" y2="18"></line>
             </svg>
-            <span>关闭</span>
           </button>
         </div>
 
-        <div id="remote-video-warning" class="remote-notice" hidden>
-          当前画面不可用，仍可发送红外按键。
+        <div id="remote-video-warning" class="remote-video-warning" role="status" hidden>
+          画面暂不可用，仍可发送红外按键
         </div>
 
-        <div id="remote-unconfigured" class="remote-empty">
-          <p class="remote-empty-title">尚未配置 Home Assistant</p>
-          <p class="remote-empty-desc">配置局域网 Home Assistant 地址与长期访问令牌后，即可通过小爱音箱 Pro 红外控制电视。</p>
-          <button type="button" id="btn-goto-ha-settings" class="btn btn-primary">去设置</button>
+        <!-- Unconfigured HA State -->
+        <div id="remote-unconfigured" class="remote-unconfigured">
+          <div class="unconfigured-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="6" y="2" width="12" height="20" rx="3"></rect>
+              <circle cx="12" cy="8" r="1.5"></circle>
+              <path d="M10 14h4"></path>
+              <path d="M12 12v4"></path>
+            </svg>
+          </div>
+          <p class="unconfigured-title">尚未配置 Home Assistant</p>
+          <p class="unconfigured-desc">配置本机或局域网 HA 地址与长期访问令牌后，即可在此遥控电视。</p>
+          <button type="button" id="btn-goto-ha-settings" class="btn btn-primary btn-block">配置 Home Assistant</button>
         </div>
 
-        <div id="remote-controls" class="remote-controls" aria-busy="false" hidden>
-          <div class="remote-row remote-row-3" role="group" aria-label="电源与信源">
-            <button type="button" class="remote-btn remote-btn-power" data-action="power" aria-label="电源">
-              <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <!-- Physical Remote Layout (15 Core Actions) -->
+        <div id="remote-controls" class="remote-body" aria-busy="false" hidden>
+          <!-- Top Utility Row: Power / Input / Mute -->
+          <div class="remote-top-row" role="group" aria-label="电源与信源">
+            <button type="button" class="remote-btn remote-pill remote-power" data-action="power" aria-label="电源">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path>
                 <line x1="12" y1="2" x2="12" y2="12"></line>
               </svg>
               <span class="remote-label">电源</span>
             </button>
-            <button type="button" class="remote-btn" data-action="input_switch" aria-label="信源">
-              <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="2" y="4" width="20" height="16" rx="2"></rect>
-                <polyline points="10 9 15 12 10 15"></polyline>
-                <line x1="2" y1="12" x2="15" y2="12"></line>
+
+            <button type="button" class="remote-btn remote-pill" data-action="input_switch" aria-label="信源">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M15 3h6v18h-6"></path>
+                <polyline points="10 17 15 12 10 7"></polyline>
+                <line x1="15" y1="12" x2="3" y2="12"></line>
               </svg>
               <span class="remote-label">信源</span>
             </button>
-            <button type="button" class="remote-btn" data-action="mute" aria-label="静音">
-              <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+
+            <button type="button" class="remote-btn remote-pill" data-action="mute" aria-label="静音">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
                 <line x1="23" y1="9" x2="17" y2="15"></line>
                 <line x1="17" y1="9" x2="23" y2="15"></line>
@@ -268,59 +220,63 @@
             </button>
           </div>
 
-          <div class="remote-dpad" role="group" aria-label="方向键与确认">
-            <span class="dpad-spacer" aria-hidden="true"></span>
-            <button type="button" class="remote-btn" data-action="up" aria-label="上">
-              <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                <polyline points="18 15 12 9 6 15"></polyline>
-              </svg>
-              <span class="remote-label">上</span>
-            </button>
-            <span class="dpad-spacer" aria-hidden="true"></span>
+          <!-- Circular Tactile D-Pad -->
+          <div class="dpad-shell" role="group" aria-label="方向与确认">
+            <div class="dpad-ring">
+              <button type="button" class="remote-btn dpad-btn dpad-up" data-action="up" aria-label="上">
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="18 15 12 9 6 15"></polyline>
+                </svg>
+                <span class="remote-label sr-only">上</span>
+              </button>
 
-            <button type="button" class="remote-btn" data-action="left" aria-label="左">
-              <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                <polyline points="15 18 9 12 15 6"></polyline>
-              </svg>
-              <span class="remote-label">左</span>
-            </button>
-            <button type="button" class="remote-btn remote-btn-ok" data-action="ok" aria-label="确认">
-              <span class="remote-label">确认</span>
-            </button>
-            <button type="button" class="remote-btn" data-action="right" aria-label="右">
-              <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                <polyline points="9 18 15 12 9 6"></polyline>
-              </svg>
-              <span class="remote-label">右</span>
-            </button>
+              <button type="button" class="remote-btn dpad-btn dpad-left" data-action="left" aria-label="左">
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="15 18 9 12 15 6"></polyline>
+                </svg>
+                <span class="remote-label sr-only">左</span>
+              </button>
 
-            <span class="dpad-spacer" aria-hidden="true"></span>
-            <button type="button" class="remote-btn" data-action="down" aria-label="下">
-              <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                <polyline points="6 9 12 15 18 9"></polyline>
-              </svg>
-              <span class="remote-label">下</span>
-            </button>
-            <span class="dpad-spacer" aria-hidden="true"></span>
+              <button type="button" class="remote-btn dpad-ok" data-action="ok" aria-label="确认">
+                <span class="remote-label">确认</span>
+              </button>
+
+              <button type="button" class="remote-btn dpad-btn dpad-right" data-action="right" aria-label="右">
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="9 18 15 12 9 6"></polyline>
+                </svg>
+                <span class="remote-label sr-only">右</span>
+              </button>
+
+              <button type="button" class="remote-btn dpad-btn dpad-down" data-action="down" aria-label="下">
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="6 9 12 15 18 9"></polyline>
+                </svg>
+                <span class="remote-label sr-only">下</span>
+              </button>
+            </div>
           </div>
 
-          <div class="remote-row remote-row-3" role="group" aria-label="导航键">
-            <button type="button" class="remote-btn" data-action="back" aria-label="返回">
-              <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <!-- Navigation Row: Back / Home / Menu -->
+          <div class="remote-nav-row" role="group" aria-label="导航功能">
+            <button type="button" class="remote-btn remote-pill" data-action="back" aria-label="返回">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="9 14 4 9 9 4"></polyline>
                 <path d="M20 20v-7a4 4 0 0 0-4-4H4"></path>
               </svg>
               <span class="remote-label">返回</span>
             </button>
-            <button type="button" class="remote-btn" data-action="home" aria-label="主页">
-              <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
-                <polyline points="9 22 9 12 15 12 15 22"></polyline>
+
+            <button type="button" class="remote-btn remote-pill" data-action="home" aria-label="主页">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 10.5L12 3l9 7.5"></path>
+                <path d="M5 9.5V20h14V9.5"></path>
               </svg>
               <span class="remote-label">主页</span>
             </button>
-            <button type="button" class="remote-btn" data-action="menu" aria-label="菜单">
-              <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+
+            <button type="button" class="remote-btn remote-pill" data-action="menu" aria-label="菜单">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <line x1="4" y1="6" x2="20" y2="6"></line>
                 <line x1="4" y1="12" x2="20" y2="12"></line>
                 <line x1="4" y1="18" x2="20" y2="18"></line>
@@ -329,73 +285,197 @@
             </button>
           </div>
 
-          <div class="remote-pair-group" role="group" aria-label="音量调节">
-            <span class="pair-label">音量</span>
-            <div class="remote-row remote-row-2">
-              <button type="button" class="remote-btn" data-action="volume_down" aria-label="音量 −">
-                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
-                  <line x1="5" y1="12" x2="19" y2="12"></line>
-                </svg>
-                <span class="remote-label">音量 −</span>
-              </button>
-              <button type="button" class="remote-btn" data-action="volume_up" aria-label="音量 +">
-                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+          <!-- Twin Vertical Rockers: Volume & Channel -->
+          <div class="rocker-pair">
+            <div class="rocker-column" role="group" aria-label="音量调节">
+              <button type="button" class="remote-btn rocker-btn" data-action="volume_up" aria-label="音量 +">
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
                   <line x1="12" y1="5" x2="12" y2="19"></line>
                   <line x1="5" y1="12" x2="19" y2="12"></line>
                 </svg>
-                <span class="remote-label">音量 +</span>
+                <span class="remote-label sr-only">音量 +</span>
+              </button>
+              <span class="rocker-caption">音量</span>
+              <button type="button" class="remote-btn rocker-btn" data-action="volume_down" aria-label="音量 −">
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+                  <line x1="5" y1="12" x2="19" y2="12"></line>
+                </svg>
+                <span class="remote-label sr-only">音量 −</span>
+              </button>
+            </div>
+
+            <div class="rocker-column" role="group" aria-label="频道切换">
+              <button type="button" class="remote-btn rocker-btn" data-action="channel_up" aria-label="频道 +">
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="18 15 12 9 6 15"></polyline>
+                </svg>
+                <span class="remote-label sr-only">频道 +</span>
+              </button>
+              <span class="rocker-caption">频道</span>
+              <button type="button" class="remote-btn rocker-btn" data-action="channel_down" aria-label="频道 −">
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="6 9 12 15 18 9"></polyline>
+                </svg>
+                <span class="remote-label sr-only">频道 −</span>
               </button>
             </div>
           </div>
 
-          <div class="remote-pair-group" role="group" aria-label="频道切换">
-            <span class="pair-label">频道</span>
-            <div class="remote-row remote-row-2">
-              <button type="button" class="remote-btn" data-action="channel_down" aria-label="频道 −">
-                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
-                  <line x1="5" y1="12" x2="19" y2="12"></line>
-                </svg>
-                <span class="remote-label">频道 −</span>
-              </button>
-              <button type="button" class="remote-btn" data-action="channel_up" aria-label="频道 +">
-                <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
-                  <line x1="12" y1="5" x2="12" y2="19"></line>
-                  <line x1="5" y1="12" x2="19" y2="12"></line>
-                </svg>
-                <span class="remote-label">频道 +</span>
-              </button>
-            </div>
+          <div id="remote-feedback" class="remote-feedback" aria-live="polite" hidden></div>
+          <div id="remote-error" class="remote-error" role="alert" hidden>
+            <span id="remote-error-text"></span>
+            <button type="button" id="btn-remote-error-settings" class="btn-link">检查 HA 设置</button>
           </div>
-
-          <p class="remote-stateless-note">单向红外发射，仅反馈是否已提交到 HA，不表示电视当前状态。</p>
-        </div>
-
-        <div id="remote-feedback" class="inline-feedback" aria-live="polite" hidden></div>
-        <div id="remote-error" class="inline-alert" role="alert" hidden>
-          <span id="remote-error-text"></span>
-          <button type="button" id="btn-remote-error-settings" class="btn-link">检查 HA 设置</button>
         </div>
       </aside>
     </main>
   </div>
 
-  <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+  <!-- Drawer Backdrop (narrow / theater mode) -->
+  <div id="drawer-backdrop" class="backdrop" hidden></div>
 
-  <div id="screenshots-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="screenshots-modal-title" hidden>
-    <div class="modal-dialog card">
-      <div class="panel-header">
-        <div class="panel-title-row">
-          <h2 id="screenshots-modal-title" class="panel-title">历史截图</h2>
-          <span id="screenshots-count" class="status-pill">0 张</span>
+  <!-- Settings Modal Dialog -->
+  <div id="settings-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title" hidden>
+    <section id="settings-section" class="modal-dialog settings-dialog">
+      <div class="modal-header">
+        <div>
+          <h2 id="settings-modal-title" class="modal-title">应用设置</h2>
+          <p class="modal-subtitle">修改采集参数会受控重启采集管线；修改 HA 遥控配置不会中断视频流。</p>
         </div>
-        <div class="button-row">
-          <button type="button" id="btn-refresh-screenshots" class="btn btn-secondary">刷新列表</button>
-          <button type="button" id="btn-close-screenshots" class="btn btn-secondary" aria-label="关闭历史截图">关闭</button>
+        <button type="button" id="btn-close-settings" class="icon-close-btn" aria-label="关闭设置">
+          <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-tabs" role="tablist" aria-label="设置分类">
+        <button type="button" id="tab-capture" class="tab-btn is-active" role="tab" aria-selected="true" aria-controls="panel-capture">
+          电视与采集
+        </button>
+        <button type="button" id="tab-ha" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-ha">
+          Home Assistant 遥控
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <!-- Tab 1: TV & Capture Settings -->
+        <div id="panel-capture" class="tab-panel" role="tabpanel" aria-labelledby="tab-capture">
+          <form id="capture-settings-form" class="settings-form" novalidate>
+            <div class="form-grid-2">
+              <label class="field">
+                <span class="field-label">电视 IP（局域网）</span>
+                <input id="input-tv-ip" name="ip" type="text" placeholder="例如 192.168.5.224" autocomplete="off" inputmode="decimal">
+              </label>
+
+              <label class="field">
+                <span class="field-label">ADB 端口</span>
+                <input id="input-adb-port" name="adb_port" type="number" min="1" max="65535" value="5555">
+              </label>
+            </div>
+
+            <div class="form-grid-3">
+              <label class="field">
+                <span class="field-label">分辨率</span>
+                <select id="select-resolution" name="resolution">
+                  <option value="720P">720P</option>
+                  <option value="1080P" selected>1080P</option>
+                  <option value="4K">4K</option>
+                </select>
+              </label>
+
+              <label class="field">
+                <span class="field-label">帧率</span>
+                <select id="select-fps" name="fps">
+                  <option value="15">15 FPS</option>
+                  <option value="25">25 FPS</option>
+                  <option value="30" selected>30 FPS</option>
+                </select>
+              </label>
+
+              <label class="field">
+                <span class="field-label">码率 (Mbps)</span>
+                <input id="input-bitrate" name="bitrate_mbps" type="number" min="2" max="12" value="4">
+              </label>
+            </div>
+
+            <div class="form-actions">
+              <button type="submit" id="btn-save-config" class="btn btn-primary">保存采集配置</button>
+              <button type="button" id="btn-test-device" class="btn btn-secondary">测试电视连接</button>
+            </div>
+
+            <div class="divider-block">
+              <div class="section-mini-header">
+                <span class="field-label">采集管线控制（仅控制采集，不停止 fnOS 应用进程）</span>
+                <span id="status-version" class="version-pill">v--</span>
+              </div>
+              <div class="form-actions">
+                <button type="button" id="btn-service-start" class="btn btn-secondary">启动采集</button>
+                <button type="button" id="btn-service-stop" class="btn btn-danger-soft">停止采集</button>
+                <button type="button" id="btn-service-restart" class="btn btn-secondary">重启采集</button>
+              </div>
+            </div>
+
+            <div id="capture-feedback" class="form-feedback" aria-live="polite" hidden></div>
+            <div id="capture-error" class="form-alert" role="alert" hidden></div>
+          </form>
+        </div>
+
+        <!-- Tab 2: Home Assistant Settings -->
+        <div id="panel-ha" class="tab-panel" role="tabpanel" aria-labelledby="tab-ha" hidden>
+          <form id="ha-settings-form" class="settings-form" novalidate>
+            <label class="field">
+              <span class="field-label">Home Assistant 地址</span>
+              <input id="input-ha-url" name="haBaseUrl" type="text" placeholder="例如 127.0.0.1:8123 或 192.168.5.100:8123" autocomplete="off">
+              <span class="field-hint">支持与飞牛 NAS 同机的 127.0.0.1:8123 / localhost:8123 或局域网地址，省略协议头时自动按默认 HTTP 处理。</span>
+            </label>
+
+            <label class="field">
+              <span class="field-label">长期访问令牌</span>
+              <input id="input-ha-token" name="token" type="password" placeholder="填写 Home Assistant 长期访问令牌" autocomplete="new-password">
+              <span class="field-hint">令牌仅加密权限（0600）保存在 NAS 本地，永不回传前端。留空保存则保持原令牌不变。</span>
+            </label>
+
+            <p class="ha-note">遥控经由 Home Assistant（xiaomi_miot）驱动小爱音箱 Pro 发射红外，依赖米家云；红外单向无状态，无法确认电视是否收到。</p>
+
+            <div class="form-actions">
+              <button type="submit" id="btn-save-ha" class="btn btn-primary">保存 HA 配置</button>
+              <button type="button" id="btn-test-ha" class="btn btn-secondary">测试 HA 连接</button>
+            </div>
+
+            <div id="ha-feedback" class="form-feedback" aria-live="polite" hidden></div>
+            <div id="ha-error" class="form-alert" role="alert" hidden></div>
+          </form>
         </div>
       </div>
-      <div id="screenshots-error" class="inline-alert" role="alert" hidden></div>
-      <div id="screenshots-empty" class="screenshots-empty" hidden>暂无历史截图，可在实时画面工具栏点击「截图」保存。</div>
-      <div id="screenshots-grid" class="screenshots-grid"></div>
+    </section>
+  </div>
+
+  <!-- History Screenshots Modal -->
+  <div id="screenshots-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="screenshots-modal-title" hidden>
+    <div class="modal-dialog screenshots-dialog">
+      <div class="modal-header">
+        <div>
+          <h2 id="screenshots-modal-title" class="modal-title">历史截图</h2>
+          <p id="screenshots-count" class="modal-subtitle">0 张</p>
+        </div>
+        <div class="modal-header-actions">
+          <button type="button" id="btn-refresh-screenshots" class="btn btn-secondary">刷新列表</button>
+          <button type="button" id="btn-close-screenshots" class="icon-close-btn" aria-label="关闭历史截图">
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="modal-body">
+        <div id="screenshots-error" class="form-alert" role="alert" hidden></div>
+        <p id="screenshots-empty" class="empty-state" hidden>暂无历史截图，点击顶部「截图」可保存当前电视画面。</p>
+        <div id="screenshots-grid" class="screenshots-grid"></div>
+      </div>
     </div>
   </div>
 

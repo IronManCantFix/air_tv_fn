@@ -36,12 +36,15 @@ type Options struct {
 	RepeatFrameAfterUs int64
 }
 
-// GenerateSCID returns a random 8-character lowercase hex scrcpy session identifier.
+// GenerateSCID returns a random 8-character lowercase hex scrcpy session identifier
+// masked to 31 bits (0x00000000..0x7fffffff) because scrcpy-server parses scid with
+// Java's signed Integer.parseInt(value, 16).
 func GenerateSCID() (string, error) {
 	var b [4]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", fmt.Errorf("generate scid: %w", err)
 	}
+	b[0] &= 0x7F
 	return hex.EncodeToString(b[:]), nil
 }
 
@@ -77,6 +80,10 @@ func (o Options) Validate() error {
 
 func isValidSCID(s string) bool {
 	if len(s) != 8 {
+		return false
+	}
+	// First hex nibble must be 0..7 so Java Integer.parseInt(scid, 16) stays non-negative 31-bit.
+	if s[0] < '0' || s[0] > '7' {
 		return false
 	}
 	for i := 0; i < len(s); i++ {

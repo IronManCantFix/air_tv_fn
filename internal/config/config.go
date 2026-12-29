@@ -220,7 +220,20 @@ func validateRemote(r RemoteConfig, opts ValidateOptions) error {
 	return nil
 }
 
-func validateHAURL(raw string, allowLoopback bool) error {
+// NormalizeHAURL trims whitespace, strips a trailing slash, and prepends http://
+// when the user enters a bare host:port such as "127.0.0.1:8123" or "192.168.5.100:8123".
+func NormalizeHAURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !strings.Contains(s, "://") && !strings.HasPrefix(strings.ToLower(s), "file:") {
+		s = "http://" + s
+	}
+	return strings.TrimRight(s, "/")
+}
+
+func validateHAURL(raw string, _ bool) error {
 	if strings.TrimSpace(raw) != raw {
 		return errors.New("must not contain leading or trailing whitespace")
 	}
@@ -257,10 +270,12 @@ func validateHAURL(raw string, allowLoopback bool) error {
 	if host == "" {
 		return errors.New("host is required")
 	}
-	if allowLoopback && strings.EqualFold(host, "localhost") {
+	// Home Assistant frequently runs on the same fnOS NAS host (127.0.0.1 / localhost)
+	// or on a LAN host; allow loopback and private/link-local unicast while rejecting public IPs.
+	if strings.EqualFold(host, "localhost") {
 		return nil
 	}
-	return validateLANUnicastIP(host, allowLoopback)
+	return validateLANUnicastIP(host, true)
 }
 
 func validateLANUnicastIP(raw string, allowLoopback bool) error {

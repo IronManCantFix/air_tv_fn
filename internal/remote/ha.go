@@ -489,11 +489,12 @@ func buildHTTPClient(custom *http.Client, timeout time.Duration, explicitTimeout
 	return &client
 }
 
-func parseAndValidateBaseURL(raw string, allowLoopback bool) (*url.URL, error) {
+func parseAndValidateBaseURL(raw string, _ bool) (*url.URL, error) {
 	if strings.TrimSpace(raw) != raw {
 		return nil, errors.New("must not contain leading or trailing whitespace")
 	}
-	u, err := url.Parse(raw)
+	normalized := config.NormalizeHAURL(raw)
+	u, err := url.Parse(normalized)
 	if err != nil {
 		return nil, fmt.Errorf("parse url: %w", err)
 	}
@@ -526,24 +527,22 @@ func parseAndValidateBaseURL(raw string, allowLoopback bool) (*url.URL, error) {
 	if host == "" {
 		return nil, errors.New("host is required")
 	}
-	if allowLoopback && strings.EqualFold(host, "localhost") {
+	// Permit same-host loopback (127.0.0.1 / ::1 / localhost) and private/link-local LAN IPs.
+	if strings.EqualFold(host, "localhost") {
 		return u, nil
 	}
 	addr, err := netip.ParseAddr(host)
 	if err != nil {
-		return nil, fmt.Errorf("host must be a valid LAN IP address: %w", err)
+		return nil, fmt.Errorf("host must be a valid local or LAN IP address: %w", err)
 	}
 	if addr.Zone() != "" || addr.Is4In6() || addr.IsUnspecified() || addr.IsMulticast() {
 		return nil, errors.New("host must be a unicast IP address")
 	}
 	if addr.IsLoopback() {
-		if allowLoopback {
-			return u, nil
-		}
-		return nil, errors.New("loopback address is not allowed")
+		return u, nil
 	}
 	if !addr.IsPrivate() && !addr.IsLinkLocalUnicast() {
-		return nil, errors.New("host must be a private or link-local LAN address")
+		return nil, errors.New("host must be a local or private LAN address")
 	}
 	return u, nil
 }

@@ -785,12 +785,14 @@ func TestErrorCodeMappings(t *testing.T) {
 }
 
 func TestHAConfigValidationRejectsUnsafeURLAndService(t *testing.T) {
-	if _, err := NewHAController(HAConfig{
-		Enabled:       true,
-		BaseURL:       "http://127.0.0.1:8123",
-		AllowLoopback: false,
-	}); err == nil {
-		t.Fatal("expected error when loopback URL used without AllowLoopback")
+	// Same-host loopback (with or without http://) is allowed for local NAS HA.
+	for _, localURL := range []string{"http://127.0.0.1:8123", "127.0.0.1:8123", "http://localhost:8123"} {
+		if _, err := NewHAController(HAConfig{
+			Enabled: true,
+			BaseURL: localURL,
+		}); err != nil {
+			t.Fatalf("expected local HA URL %q to succeed, got: %v", localURL, err)
+		}
 	}
 
 	if _, err := NewHAController(HAConfig{

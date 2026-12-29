@@ -109,8 +109,6 @@ func TestValidateRejectsInvalidHAURL(t *testing.T) {
 		url  string
 	}{
 		{name: "public_ip", url: "http://8.8.8.8:8123"},
-		{name: "loopback_default_rejected", url: "http://127.0.0.1:8123"},
-		{name: "localhost_default_rejected", url: "http://localhost:8123"},
 		{name: "userinfo_rejected", url: "http://user:pass@192.168.5.100:8123"},
 		{name: "file_scheme", url: "file:///etc/passwd"},
 		{name: "ftp_scheme", url: "ftp://192.168.5.100:21"},
@@ -131,24 +129,27 @@ func TestValidateRejectsInvalidHAURL(t *testing.T) {
 		})
 	}
 
-	// Private LAN URL passes strict Validate().
-	cfg := Default()
-	cfg.Remote.HAURL = "http://192.168.5.100:8123"
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("expected private LAN HA URL to pass, got: %v", err)
+	// Private LAN and same-host loopback (fnOS NAS local HA) URLs pass Validate().
+	for _, validURL := range []string{
+		"http://192.168.5.100:8123",
+		"http://127.0.0.1:8123",
+		"http://localhost:8123",
+		"http://[::1]:8123",
+		NormalizeHAURL("127.0.0.1:8123"),
+		NormalizeHAURL(" 192.168.5.100:8123/ "),
+	} {
+		cfg := Default()
+		cfg.Remote.HAURL = validURL
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected HA URL %q to pass Validate(), got: %v", validURL, err)
+		}
 	}
 
-	// Loopback passes only with AllowLoopbackHA=true, while public IP still fails.
-	cfgLoopback := Default()
-	cfgLoopback.Remote.HAURL = "http://127.0.0.1:18123"
-	if err := cfgLoopback.ValidateWithOptions(ValidateOptions{AllowLoopbackHA: true}); err != nil {
-		t.Fatalf("expected loopback HA URL with AllowLoopbackHA to pass, got: %v", err)
+	if got := NormalizeHAURL("127.0.0.1:8123"); got != "http://127.0.0.1:8123" {
+		t.Fatalf("NormalizeHAURL(127.0.0.1:8123) = %q, want http://127.0.0.1:8123", got)
 	}
-
-	cfgPublic := Default()
-	cfgPublic.Remote.HAURL = "http://8.8.8.8:8123"
-	if err := cfgPublic.ValidateWithOptions(ValidateOptions{AllowLoopbackHA: true}); err == nil {
-		t.Fatal("expected public HA URL to fail even with AllowLoopbackHA=true")
+	if got := NormalizeHAURL("https://192.168.5.100:8123/"); got != "https://192.168.5.100:8123" {
+		t.Fatalf("NormalizeHAURL(https://.../) = %q, want https://192.168.5.100:8123", got)
 	}
 }
 

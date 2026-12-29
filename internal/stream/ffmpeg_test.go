@@ -35,15 +35,16 @@ func TestFFmpegArgsIsCopyOnly(t *testing.T) {
 		}
 	}
 
-	t.Run("default rtmp", func(t *testing.T) {
-		args, err := FFmpegArgs("rtmp://127.0.0.1:1935/airtv", "")
+	t.Run("default rtmp with query auth", func(t *testing.T) {
+		url := "rtmp://127.0.0.1:1935/airtv?user=p_1234&pass=secretpass"
+		args, err := FFmpegArgs(url, "")
 		if err != nil {
 			t.Fatalf("FFmpegArgs(rtmp) failed: %v", err)
 		}
 		checkCommon(t, args)
 		joined := strings.Join(args, " ")
-		if !strings.Contains(joined, "-f flv rtmp://127.0.0.1:1935/airtv") {
-			t.Fatalf("expected flv rtmp output, got %v", args)
+		if !strings.Contains(joined, "-f flv "+url) {
+			t.Fatalf("expected flv rtmp output with query auth, got %v", args)
 		}
 	})
 

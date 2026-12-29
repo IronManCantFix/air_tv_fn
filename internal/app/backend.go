@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -248,9 +249,11 @@ func (b *RealBackend) StartCapture(ctx context.Context, cfg config.Config) (io.R
 		return nil, nil, fmt.Errorf("start scrcpy server: %w", err)
 	}
 
-	// Drain adb shell stdout/stderr into structured logs; never treat shell stdout as video.
-	go drainReaderToLog(shellProc.Stdout(), b.log, "scrcpy", slog.LevelDebug)
-	go drainReaderToLog(shellProc.Stderr(), b.log, "scrcpy", slog.LevelWarn)
+	// Drain adb shell stdout/stderr into structured logs and retain the latest line
+	// for actionable error diagnostics; never treat shell stdout as video.
+	var scrcpyTail tailLineCapture
+	go drainReaderToLog(shellProc.Stdout(), b.log, "scrcpy", slog.LevelDebug, &scrcpyTail)
+	go drainReaderToLog(shellProc.Stderr(), b.log, "scrcpy", slog.LevelWarn, &scrcpyTail)
 
 	shellExited := make(chan error, 1)
 	go func() {
@@ -266,6 +269,9 @@ func (b *RealBackend) StartCapture(ctx context.Context, cfg config.Config) (io.R
 		_ = shellProc.Stop(stopCtx)
 		cancel()
 		cleanupForward()
+		if detail := scrcpyTail.Last(); detail != "" {
+			return nil, nil, fmt.Errorf("dial scrcpy stream: %w (%s)", err, detail)
+		}
 		return nil, nil, fmt.Errorf("dial scrcpy stream: %w", err)
 	}
 
@@ -372,7 +378,7 @@ func (b *RealBackend) StartStream(
 	}
 
 	streamCtx, streamCancel := context.WithCancel(ctx)
-	secrets := []string{readPass, pubPass}
+	secrets := []string{readPass, pubPass, url.QueryEscape(readPass), url.QueryEscape(pubPass)}
 	mtxLogW := newLogLineWriter(b.log, "mediamtx", slog.LevelWarn, secrets)
 	ffLogW := newLogLineWriter(b.log, "ffmpeg", slog.LevelWarn, secrets)
 
@@ -402,7 +408,14 @@ func (b *RealBackend) StartStream(
 		return fmt.Errorf("mediamtx not ready: %w", err)
 	}
 
-	publishURL := fmt.Sprintf("rtmp://%s:%s@127.0.0.1:%d/%s", pubUser, pubPass, rtmpPort, MediaMTXStreamPath)
+	// MediaMTX RTMP internal auth requires user/pass query parameters (not rtmp://user:pass@host).
+	publishURL := fmt.Sprintf(
+		"rtmp://127.0.0.1:%d/%s?user=%s&pass=%s",
+		rtmpPort,
+		MediaMTXStreamPath,
+		url.QueryEscape(pubUser),
+		url.QueryEscape(pubPass),
+	)
 	ffmpegArgs, err := stream.FFmpegArgs(publishURL, "rtmp")
 	if err != nil {
 		return fmt.Errorf("build ffmpeg args: %w", err)
@@ -485,10 +498,15 @@ func (b *RealBackend) StartStream(
 		streamCancel()
 		_ = ffStdin.Close()
 		<-proxyErrCh
+		ffLogW.Flush()
 		if ctx.Err() != nil {
 			retErr = ctx.Err()
 		} else if err := ffGroup.Err(); err != nil {
-			retErr = fmt.Errorf("ffmpeg exited: %w", err)
+			if detail := ffLogW.LastLine(); detail != "" {
+				retErr = fmt.Errorf("ffmpeg exited: %w (%s)", err, detail)
+			} else {
+				retErr = fmt.Errorf("ffmpeg exited: %w", err)
+			}
 		} else {
 			retErr = errors.New("ffmpeg exited unexpectedly")
 		}
@@ -496,10 +514,15 @@ func (b *RealBackend) StartStream(
 		streamCancel()
 		_ = ffStdin.Close()
 		<-proxyErrCh
+		mtxLogW.Flush()
 		if ctx.Err() != nil {
 			retErr = ctx.Err()
 		} else if err := mtxGroup.Err(); err != nil {
-			retErr = fmt.Errorf("mediamtx exited: %w", err)
+			if detail := mtxLogW.LastLine(); detail != "" {
+				retErr = fmt.Errorf("mediamtx exited: %w (%s)", err, detail)
+			} else {
+				retErr = fmt.Errorf("mediamtx exited: %w", err)
+			}
 		} else {
 			retErr = errors.New("mediamtx exited unexpectedly")
 		}
@@ -738,7 +761,33 @@ func waitTCPReady(ctx context.Context, addr string, procDone <-chan struct{}, ti
 	}
 }
 
-func drainReaderToLog(rc io.ReadCloser, log *slog.Logger, component string, level slog.Level) {
+type tailLineCapture struct {
+	mu   sync.Mutex
+	last string
+}
+
+func (t *tailLineCapture) Set(line string) {
+	if t == nil || line == "" {
+		return
+	}
+	if len(line) > 200 {
+		line = line[:200] + "..."
+	}
+	t.mu.Lock()
+	t.last = line
+	t.mu.Unlock()
+}
+
+func (t *tailLineCapture) Last() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.last
+}
+
+func drainReaderToLog(rc io.ReadCloser, log *slog.Logger, component string, level slog.Level, tail *tailLineCapture) {
 	if rc == nil {
 		return
 	}
@@ -751,6 +800,7 @@ func drainReaderToLog(rc io.ReadCloser, log *slog.Logger, component string, leve
 		if line == "" {
 			continue
 		}
+		tail.Set(line)
 		log.Log(context.Background(), level, line, "component", component)
 	}
 }
@@ -762,6 +812,7 @@ type logLineWriter struct {
 	level     slog.Level
 	secrets   []string
 	buf       bytes.Buffer
+	lastLine  string
 }
 
 func newLogLineWriter(log *slog.Logger, component string, level slog.Level, secrets []string) *logLineWriter {
@@ -771,6 +822,12 @@ func newLogLineWriter(log *slog.Logger, component string, level slog.Level, secr
 		level:     level,
 		secrets:   secrets,
 	}
+}
+
+func (w *logLineWriter) LastLine() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.lastLine
 }
 
 func (w *logLineWriter) Write(p []byte) (int, error) {
@@ -805,6 +862,11 @@ func (w *logLineWriter) emitLocked() {
 		if s != "" {
 			line = strings.ReplaceAll(line, s, "[REDACTED]")
 		}
+	}
+	if len(line) > 200 {
+		w.lastLine = line[:200] + "..."
+	} else {
+		w.lastLine = line
 	}
 	w.log.Log(context.Background(), w.level, line, "component", w.component)
 }

@@ -38,6 +38,16 @@ func TestGenerateSCID(t *testing.T) {
 	if scid1 == scid2 {
 		t.Fatalf("expected distinct random scids, got %q twice", scid1)
 	}
+	// Verify scid is always 31-bit non-negative (first hex nibble 0..7) for Java Integer.parseInt.
+	for i := 0; i < 500; i++ {
+		s, err := GenerateSCID()
+		if err != nil {
+			t.Fatalf("GenerateSCID iteration %d failed: %v", i, err)
+		}
+		if len(s) != 8 || s[0] < '0' || s[0] > '7' {
+			t.Fatalf("scid %q violates 31-bit non-negative Java int constraint", s)
+		}
+	}
 }
 
 func TestServerArgsContainsRequired(t *testing.T) {
@@ -103,7 +113,7 @@ func TestServerArgsContainsRequired(t *testing.T) {
 func TestServerArgsRejectsInvalid(t *testing.T) {
 	base := Options{
 		ServerVersion:      "5.2",
-		SCID:               "deadbeef",
+		SCID:               "1a2b3c4d",
 		MaxSize:            1920,
 		MaxFPS:             30,
 		Bitrate:            4_000_000,
@@ -119,6 +129,8 @@ func TestServerArgsRejectsInvalid(t *testing.T) {
 		{"version with spaces", func(o *Options) { o.ServerVersion = "5.2 --bad" }},
 		{"short scid", func(o *Options) { o.SCID = "abcd" }},
 		{"non-hex scid", func(o *Options) { o.SCID = "zzzz1234" }},
+		{"scid high bit set 80000000", func(o *Options) { o.SCID = "80000000" }},
+		{"scid high bit set ffffffff", func(o *Options) { o.SCID = "ffffffff" }},
 		{"invalid max_size", func(o *Options) { o.MaxSize = 1080 }},
 		{"invalid max_fps", func(o *Options) { o.MaxFPS = 60 }},
 		{"bitrate too low", func(o *Options) { o.Bitrate = 1_000_000 }},

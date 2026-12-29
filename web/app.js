@@ -9,17 +9,18 @@ import {
 const POLL_INTERVAL_MS = 2000;
 const ICE_GATHER_TIMEOUT_MS = 1500;
 const FEEDBACK_TIMEOUT_MS = 3200;
+const WIDE_BREAKPOINT_PX = 1024;
 
 const OVERLAY_HINTS = {
-  stopped: "采集管线已停止，可在下方设置中点击「启动采集」。",
+  stopped: "采集管线已停止，可在「设置 → 电视与采集」中点击启动采集。",
   connecting: "正在通过局域网 ADB 连接电视。",
   awaiting_authorization: "请在电视屏幕上确认「允许 USB 调试」授权此 NAS。",
   starting: "正在启动 scrcpy 与本地转发管线。",
   screen_off: "电视当前处于息屏或休眠状态，唤醒电视后将自动恢复画面。",
   backoff: "采集连接已中断，后台正在按退避策略自动重连。",
   offline: "无法连接电视，请确认电视已开机并启用网络调试（ADB over TCP）。",
-  error: "采集管线异常，请检查下方电视配置或错误信息。",
-  unconfigured: "尚未配置电视 IP，请在下方设置中填写并保存。",
+  error: "采集管线异常，请检查电视配置或错误信息。",
+  unconfigured: "尚未配置电视 IP，请点击下方「打开设置」填写电视地址。",
 };
 
 const ADB_STATE_LABELS = {
@@ -46,6 +47,7 @@ const dom = {
   videoOverlayTitle: document.getElementById("video-overlay-title"),
   videoOverlayDetail: document.getElementById("video-overlay-detail"),
   btnOverlayRetry: document.getElementById("btn-overlay-retry"),
+  btnOverlaySettings: document.getElementById("btn-overlay-settings"),
   videoFeedback: document.getElementById("video-feedback"),
   videoAlert: document.getElementById("video-alert"),
 
@@ -55,6 +57,7 @@ const dom = {
   btnTheater: document.getElementById("btn-theater"),
   btnFullscreen: document.getElementById("btn-fullscreen"),
   btnRemoteDrawer: document.getElementById("btn-remote-drawer"),
+  btnOpenSettings: document.getElementById("btn-open-settings"),
   btnStageRemote: document.getElementById("btn-stage-remote"),
   btnStageExit: document.getElementById("btn-stage-exit"),
 
@@ -69,6 +72,13 @@ const dom = {
   remoteErrorText: document.getElementById("remote-error-text"),
   btnRemoteErrorSettings: document.getElementById("btn-remote-error-settings"),
   remoteButtons: Array.from(document.querySelectorAll(".remote-btn[data-action]")),
+
+  settingsModal: document.getElementById("settings-modal"),
+  btnCloseSettings: document.getElementById("btn-close-settings"),
+  tabCapture: document.getElementById("tab-capture"),
+  tabHA: document.getElementById("tab-ha"),
+  panelCapture: document.getElementById("panel-capture"),
+  panelHA: document.getElementById("panel-ha"),
 
   captureForm: document.getElementById("capture-settings-form"),
   inputTvIp: document.getElementById("input-tv-ip"),
@@ -373,7 +383,7 @@ async function connectPlayer() {
       } else if (state === "failed" || state === "disconnected" || state === "closed") {
         if (!tryHLSFallback(hlsUrl, gen)) {
           appState.playerState = "error";
-          appState.playerError = "播放器 WebRTC 连接中断，正在自动重试或可点击「刷新播放器」。";
+          appState.playerError = "播放器 WebRTC 连接中断，正在自动重试或可点击「刷新画面」。";
           renderVideoOverlay();
           schedulePlayerReconnect();
         }
@@ -424,7 +434,7 @@ async function connectPlayer() {
       appState.playerState = "error";
       appState.playerError = err && err.message
         ? `播放器连接失败：${err.message}`
-        : "播放器连接失败，请点击「刷新播放器」重试。";
+        : "播放器连接失败，请点击「刷新画面」重试。";
       renderVideoOverlay();
       schedulePlayerReconnect();
     }
@@ -435,7 +445,8 @@ async function connectPlayer() {
 
 function renderVideoOverlay() {
   const status = appState.status;
-  const phase = status?.capture?.phase || "";
+  const ip = status?.device?.ip || "";
+  const phase = status?.capture?.phase || (ip ? "" : "unconfigured");
   const streamReady = Boolean(status?.stream?.ready);
   const lastError = status?.lastError ?? status?.last_error ?? "";
 
@@ -466,6 +477,7 @@ function renderVideoOverlay() {
     dom.videoOverlayTitle.textContent = "未获取到服务状态";
     dom.videoOverlayDetail.textContent = "正在连接 AIR_TV 后端服务。";
     dom.btnOverlayRetry.hidden = true;
+    dom.btnOverlaySettings.hidden = true;
     return;
   }
 
@@ -473,30 +485,34 @@ function renderVideoOverlay() {
     if (appState.playerState === "error") {
       dom.videoOverlayCard.dataset.tone = "error";
       dom.videoOverlayTitle.textContent = "播放器连接异常";
-      dom.videoOverlayDetail.textContent = appState.playerError || "视频流播放失败，可尝试手动刷新播放器。";
+      dom.videoOverlayDetail.textContent = appState.playerError || "视频流播放失败，可尝试手动刷新画面。";
       dom.btnOverlayRetry.hidden = false;
+      dom.btnOverlaySettings.hidden = true;
       return;
     }
     dom.videoOverlayCard.dataset.tone = "warn";
     dom.videoOverlayTitle.textContent = streamReady ? "正在建立视频播放" : "采集已启动，等待关键帧";
     dom.videoOverlayDetail.textContent = "后台采集正在运行，正在协商本地 WebRTC 画面。";
     dom.btnOverlayRetry.hidden = false;
+    dom.btnOverlaySettings.hidden = true;
     return;
   }
 
-  const tone = statusTone(phase);
+  const effectivePhase = !ip ? "unconfigured" : phase;
+  const tone = statusTone(effectivePhase);
   dom.videoOverlayCard.dataset.tone = tone;
-  dom.videoOverlayTitle.textContent = statusLabel(phase);
+  dom.videoOverlayTitle.textContent = statusLabel(effectivePhase);
 
-  let detail = OVERLAY_HINTS[phase] || "当前无可用画面。";
-  if (phase === "backoff" && status.capture?.attempt > 0) {
+  let detail = OVERLAY_HINTS[effectivePhase] || "当前无可用画面。";
+  if (effectivePhase === "backoff" && status.capture?.attempt > 0) {
     detail = `${detail}（第 ${status.capture.attempt} 次重试）`;
   }
-  if (lastError) {
+  if (lastError && effectivePhase !== "unconfigured") {
     detail = `${detail} 详情：${lastError}`;
   }
   dom.videoOverlayDetail.textContent = detail;
   dom.btnOverlayRetry.hidden = true;
+  dom.btnOverlaySettings.hidden = effectivePhase !== "unconfigured" && effectivePhase !== "stopped" && effectivePhase !== "error" && effectivePhase !== "backoff";
 }
 
 function renderStatus(status) {
@@ -504,9 +520,9 @@ function renderStatus(status) {
 
   const ip = status?.device?.ip || "";
   const port = status?.device?.port || 5555;
-  dom.statusDevice.textContent = ip ? `电视 ${ip}:${port}` : "未配置电视";
+  dom.statusDevice.textContent = ip ? `${ip}:${port}` : "未配置电视";
 
-  const phase = status?.capture?.phase || (ip ? "stopped" : "unconfigured");
+  const phase = !ip ? "unconfigured" : (status?.capture?.phase || "stopped");
   dom.statusBadge.dataset.tone = statusTone(phase);
   dom.statusText.textContent = statusLabel(phase);
   dom.statusCapture.textContent = formatCapture(status?.capture);
@@ -551,7 +567,6 @@ function renderRemote(remote) {
   dom.remoteUnconfigured.hidden = available;
   dom.remoteControls.hidden = !available;
 
-  // Update HA token placeholder to reflect configured state without exposing token.
   if (remote && remote.configured) {
     dom.inputHaToken.placeholder = "已配置（留空保持不变）";
   } else {
@@ -615,7 +630,6 @@ async function sendRemoteAction(actionId, label, btn) {
   setRemoteBusy(true, btn);
 
   try {
-    // Single attempt only — infrared commands are non-idempotent and must never auto-retry.
     await apiRequest("./api/v1/remote/actions", {
       method: "POST",
       body: JSON.stringify({ action: actionId }),
@@ -630,7 +644,39 @@ async function sendRemoteAction(actionId, label, btn) {
   }
 }
 
-/* ---------------- Config & Settings ---------------- */
+/* ---------------- Settings Modal & Tabs ---------------- */
+
+function switchSettingsTab(tab) {
+  const isHA = tab === "ha";
+  dom.tabCapture.classList.toggle("is-active", !isHA);
+  dom.tabCapture.setAttribute("aria-selected", isHA ? "false" : "true");
+  dom.panelCapture.hidden = isHA;
+
+  dom.tabHA.classList.toggle("is-active", isHA);
+  dom.tabHA.setAttribute("aria-selected", isHA ? "true" : "false");
+  dom.panelHA.hidden = !isHA;
+}
+
+function openSettingsModal(tab = "capture") {
+  if (document.fullscreenElement && typeof document.exitFullscreen === "function") {
+    document.exitFullscreen().catch(() => {});
+  }
+  setTheaterMode(false);
+  setRemoteDrawerOpen(false);
+  switchSettingsTab(tab);
+  dom.settingsModal.hidden = false;
+  if (tab === "ha") {
+    dom.inputHaUrl.focus();
+  } else {
+    dom.inputTvIp.focus();
+  }
+}
+
+function closeSettingsModal() {
+  dom.settingsModal.hidden = true;
+}
+
+/* ---------------- Config & Settings Actions ---------------- */
 
 function populateConfigForm(cfg) {
   appState.config = cfg;
@@ -812,7 +858,6 @@ async function handleSaveHAConfig(event) {
       method: "PUT",
       body: JSON.stringify(payload),
     });
-    // Never keep the token in the DOM after saving.
     dom.inputHaToken.value = "";
     hideElement(dom.remoteError);
     showFeedback(dom.haFeedback, "Home Assistant 配置已保存（未重启视频采集）。");
@@ -944,12 +989,35 @@ async function loadScreenshots() {
   }
 }
 
-/* ---------------- Drawer, Theater & Fullscreen ---------------- */
+/* ---------------- Remote Dock / Drawer, Theater & Fullscreen ---------------- */
+
+function isWideViewport() {
+  return window.innerWidth > WIDE_BREAKPOINT_PX && !document.body.classList.contains("theater-mode");
+}
 
 function setRemoteDrawerOpen(open) {
   document.body.classList.toggle("remote-drawer-open", open);
   dom.drawerBackdrop.hidden = !open;
   dom.btnRemoteDrawer.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+function toggleRemotePanel() {
+  if (isWideViewport()) {
+    const collapsed = document.body.classList.toggle("remote-collapsed");
+    dom.btnRemoteDrawer.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    return;
+  }
+  const isOpen = document.body.classList.contains("remote-drawer-open");
+  setRemoteDrawerOpen(!isOpen);
+}
+
+function closeRemotePanel() {
+  if (isWideViewport()) {
+    document.body.classList.add("remote-collapsed");
+    dom.btnRemoteDrawer.setAttribute("aria-expanded", "false");
+    return;
+  }
+  setRemoteDrawerOpen(false);
 }
 
 function setTheaterMode(enabled) {
@@ -983,25 +1051,22 @@ async function handleFullscreen() {
   showFeedback(dom.videoFeedback, "当前容器限制全屏 API，已切换为应用内剧场模式。");
 }
 
-function jumpToHASettings() {
-  setRemoteDrawerOpen(false);
-  setTheaterMode(false);
-  if (document.fullscreenElement && typeof document.exitFullscreen === "function") {
-    document.exitFullscreen().catch(() => {});
-  }
-  dom.haForm.scrollIntoView({ behavior: "smooth", block: "center" });
-  dom.inputHaUrl.focus();
-}
-
 /* ---------------- Event Binding & Init ---------------- */
 
 function bindEvents() {
-  dom.btnRefreshPlayer.addEventListener("click", () => {
-    connectPlayer();
+  dom.btnRefreshPlayer.addEventListener("click", () => connectPlayer());
+  dom.btnOverlayRetry.addEventListener("click", () => connectPlayer());
+  dom.btnOverlaySettings.addEventListener("click", () => openSettingsModal("capture"));
+
+  dom.btnOpenSettings.addEventListener("click", () => openSettingsModal("capture"));
+  dom.btnCloseSettings.addEventListener("click", closeSettingsModal);
+  dom.settingsModal.addEventListener("click", (event) => {
+    if (event.target === dom.settingsModal) {
+      closeSettingsModal();
+    }
   });
-  dom.btnOverlayRetry.addEventListener("click", () => {
-    connectPlayer();
-  });
+  dom.tabCapture.addEventListener("click", () => switchSettingsTab("capture"));
+  dom.tabHA.addEventListener("click", () => switchSettingsTab("ha"));
 
   dom.btnTakeScreenshot.addEventListener("click", handleTakeScreenshot);
   dom.btnOpenScreenshots.addEventListener("click", () => {
@@ -1023,18 +1088,14 @@ function bindEvents() {
   });
   dom.btnFullscreen.addEventListener("click", handleFullscreen);
 
-  const toggleDrawer = () => {
-    const isOpen = document.body.classList.contains("remote-drawer-open");
-    setRemoteDrawerOpen(!isOpen);
-  };
-  dom.btnRemoteDrawer.addEventListener("click", toggleDrawer);
+  dom.btnRemoteDrawer.addEventListener("click", toggleRemotePanel);
   dom.btnStageRemote.addEventListener("click", () => {
-    // Exit native fullscreen first so the fixed remote drawer is visible above the viewport.
     if (document.fullscreenElement && typeof document.exitFullscreen === "function") {
       document.exitFullscreen().catch(() => {});
       setTheaterMode(true);
     }
-    toggleDrawer();
+    const isOpen = document.body.classList.contains("remote-drawer-open");
+    setRemoteDrawerOpen(!isOpen);
   });
   dom.btnStageExit.addEventListener("click", () => {
     if (document.fullscreenElement && typeof document.exitFullscreen === "function") {
@@ -1042,11 +1103,11 @@ function bindEvents() {
     }
     setTheaterMode(false);
   });
-  dom.btnCloseRemote.addEventListener("click", () => setRemoteDrawerOpen(false));
+  dom.btnCloseRemote.addEventListener("click", closeRemotePanel);
   dom.drawerBackdrop.addEventListener("click", () => setRemoteDrawerOpen(false));
 
-  dom.btnGotoHASettings.addEventListener("click", jumpToHASettings);
-  dom.btnRemoteErrorSettings.addEventListener("click", jumpToHASettings);
+  dom.btnGotoHASettings.addEventListener("click", () => openSettingsModal("ha"));
+  dom.btnRemoteErrorSettings.addEventListener("click", () => openSettingsModal("ha"));
 
   for (const btn of dom.remoteButtons) {
     btn.addEventListener("click", () => {
@@ -1067,7 +1128,9 @@ function bindEvents() {
 
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
-    if (!dom.screenshotsModal.hidden) {
+    if (!dom.settingsModal.hidden) {
+      closeSettingsModal();
+    } else if (!dom.screenshotsModal.hidden) {
       dom.screenshotsModal.hidden = true;
     } else if (document.body.classList.contains("remote-drawer-open")) {
       setRemoteDrawerOpen(false);
