@@ -16,8 +16,8 @@ import (
 const (
 	// MinBitrateBps is the minimum supported H.264 video bitrate (2 Mbps).
 	MinBitrateBps = 2_000_000
-	// MaxBitrateBps is the maximum supported H.264 video bitrate (12 Mbps).
-	MaxBitrateBps = 12_000_000
+	// MaxBitrateBps is the maximum supported H.264 video bitrate (20 Mbps).
+	MaxBitrateBps = 20_000_000
 
 	dialRetryInitial = 50 * time.Millisecond
 	dialRetryMax     = 250 * time.Millisecond
@@ -25,7 +25,7 @@ const (
 	maxSPSBufferSize = 4096
 )
 
-// Options configures standalone scrcpy-server raw H.264 capture arguments.
+// Options configures standalone scrcpy-server H.264 video (and optional raw PCM audio) capture arguments.
 type Options struct {
 	ServerVersion      string
 	SCID               string
@@ -34,6 +34,8 @@ type Options struct {
 	Bitrate            int
 	IFrameInterval     int
 	RepeatFrameAfterUs int64
+	BitrateMode        string
+	AudioEnabled       bool
 }
 
 // GenerateSCID returns a random 8-character lowercase hex scrcpy session identifier
@@ -75,6 +77,11 @@ func (o Options) Validate() error {
 	if o.RepeatFrameAfterUs < 0 {
 		return fmt.Errorf("invalid repeat-previous-frame-after: %d", o.RepeatFrameAfterUs)
 	}
+	switch strings.ToLower(strings.TrimSpace(o.BitrateMode)) {
+	case "", "default", "vbr", "cbr":
+	default:
+		return fmt.Errorf("invalid bitrate_mode: %q", o.BitrateMode)
+	}
 	return nil
 }
 
@@ -105,15 +112,33 @@ func ServerArgs(o Options) ([]string, error) {
 		o.ServerVersion,
 		"scid=" + strings.ToLower(o.SCID),
 		"tunnel_forward=true",
-		"audio=false",
 		"control=false",
 		"cleanup=false",
-		"raw_stream=true",
+	}
+	if o.AudioEnabled {
+		// In dual-socket mode, keep send_dummy_byte=true so the client knows the
+		// server has accepted the video socket before dialing the audio socket,
+		// while disabling all other framing/meta headers so both sockets carry raw media.
+		args = append(args,
+			"audio=true",
+			"audio_codec=raw",
+			"send_device_meta=false",
+			"send_codec_meta=false",
+			"send_frame_meta=false",
+			"send_dummy_byte=true",
+		)
+	} else {
+		args = append(args,
+			"audio=false",
+			"raw_stream=true",
+		)
+	}
+	args = append(args,
 		"video_codec=h264",
 		fmt.Sprintf("max_size=%d", o.MaxSize),
 		fmt.Sprintf("max_fps=%d", o.MaxFPS),
 		fmt.Sprintf("video_bit_rate=%d", o.Bitrate),
-	}
+	)
 
 	var codecOpts []string
 	if o.IFrameInterval > 0 {
@@ -121,6 +146,12 @@ func ServerArgs(o Options) ([]string, error) {
 	}
 	if o.RepeatFrameAfterUs > 0 {
 		codecOpts = append(codecOpts, fmt.Sprintf("repeat-previous-frame-after:long=%d", o.RepeatFrameAfterUs))
+	}
+	switch strings.ToLower(strings.TrimSpace(o.BitrateMode)) {
+	case "vbr":
+		codecOpts = append(codecOpts, "bitrate-mode=1")
+	case "cbr":
+		codecOpts = append(codecOpts, "bitrate-mode=2")
 	}
 	if len(codecOpts) > 0 {
 		args = append(args, "video_codec_options="+strings.Join(codecOpts, ","))
@@ -264,6 +295,207 @@ func DialStream(ctx context.Context, addr string, serverExited <-chan error) (io
 				return nil, nil, err
 			}
 			return nil, nil, attemptCtx.Err()
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > dialRetryMax {
+			backoff = dialRetryMax
+		}
+	}
+}
+
+// DialAVStreams connects to a standalone scrcpy-server launched with audio=true and
+// send_dummy_byte=true. It dials the video socket first, waits for the 1-byte dummy
+// handshake (retrying immediate adb-forward EOFs until the server listens), dials
+// the second socket for raw PCM audio, and then reads the first H.264 video chunk.
+func DialAVStreams(ctx context.Context, addr string, serverExited <-chan error) (io.ReadCloser, []byte, io.ReadCloser, error) {
+	attemptCtx, cancelAttempt := context.WithCancel(ctx)
+	defer cancelAttempt()
+
+	var (
+		mu          sync.Mutex
+		videoActive net.Conn
+		audioActive net.Conn
+		exited      bool
+		exitErr     error
+	)
+
+	closeActive := func() {
+		if videoActive != nil {
+			_ = videoActive.Close()
+		}
+		if audioActive != nil {
+			_ = audioActive.Close()
+		}
+	}
+
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-stopWatch:
+			return
+		case <-ctx.Done():
+			mu.Lock()
+			closeActive()
+			mu.Unlock()
+			cancelAttempt()
+		case err, ok := <-serverExited:
+			mu.Lock()
+			exited = true
+			if ok && err != nil {
+				exitErr = fmt.Errorf("scrcpy server exited: %w", err)
+			} else {
+				exitErr = errors.New("scrcpy server exited before stream started")
+			}
+			closeActive()
+			mu.Unlock()
+			cancelAttempt()
+		}
+	}()
+
+	stopWatcher := func() {
+		select {
+		case <-stopWatch:
+		default:
+			close(stopWatch)
+		}
+		<-watchDone
+	}
+	defer stopWatcher()
+
+	checkAborted := func() error {
+		mu.Lock()
+		isExited := exited
+		sErr := exitErr
+		mu.Unlock()
+		if isExited {
+			return sErr
+		}
+		return ctx.Err()
+	}
+
+	backoff := dialRetryInitial
+	dialer := &net.Dialer{Timeout: dialAttemptTTL}
+
+	for {
+		if err := checkAborted(); err != nil {
+			return nil, nil, nil, err
+		}
+
+		vConn, err := dialer.DialContext(attemptCtx, "tcp", addr)
+		if err == nil {
+			mu.Lock()
+			if exited || ctx.Err() != nil {
+				sErr := exitErr
+				if !exited {
+					sErr = ctx.Err()
+				}
+				mu.Unlock()
+				_ = vConn.Close()
+				return nil, nil, nil, sErr
+			}
+			videoActive = vConn
+			mu.Unlock()
+
+			// Wait for the 1-byte dummy byte confirming scrcpy-server accepted the video socket.
+			buf := make([]byte, 32*1024)
+			n, readErr := vConn.Read(buf)
+			if err := checkAborted(); err != nil {
+				mu.Lock()
+				videoActive = nil
+				mu.Unlock()
+				_ = vConn.Close()
+				return nil, nil, nil, err
+			}
+			if n <= 0 {
+				mu.Lock()
+				videoActive = nil
+				mu.Unlock()
+				_ = vConn.Close()
+				_ = readErr
+			} else {
+				// Server has accepted video and sent dummy byte; immediately open the audio socket.
+				aConn, aErr := dialer.DialContext(attemptCtx, "tcp", addr)
+				if aErr != nil {
+					mu.Lock()
+					videoActive = nil
+					mu.Unlock()
+					_ = vConn.Close()
+					if abortErr := checkAborted(); abortErr != nil {
+						return nil, nil, nil, abortErr
+					}
+					return nil, nil, nil, fmt.Errorf("dial scrcpy audio socket: %w", aErr)
+				}
+
+				mu.Lock()
+				if exited || ctx.Err() != nil {
+					sErr := exitErr
+					if !exited {
+						sErr = ctx.Err()
+					}
+					videoActive = nil
+					mu.Unlock()
+					_ = vConn.Close()
+					_ = aConn.Close()
+					return nil, nil, nil, sErr
+				}
+				audioActive = aConn
+				mu.Unlock()
+
+				var firstVideo []byte
+				if n > 1 {
+					firstVideo = make([]byte, n-1)
+					copy(firstVideo, buf[1:n])
+				} else {
+					vn, vErr := vConn.Read(buf)
+					if abortErr := checkAborted(); abortErr != nil {
+						mu.Lock()
+						videoActive = nil
+						audioActive = nil
+						mu.Unlock()
+						_ = vConn.Close()
+						_ = aConn.Close()
+						return nil, nil, nil, abortErr
+					}
+					if vn <= 0 {
+						mu.Lock()
+						videoActive = nil
+						audioActive = nil
+						mu.Unlock()
+						_ = vConn.Close()
+						_ = aConn.Close()
+						if vErr == nil {
+							vErr = io.EOF
+						}
+						return nil, nil, nil, fmt.Errorf("read initial video chunk: %w", vErr)
+					}
+					firstVideo = make([]byte, vn)
+					copy(firstVideo, buf[:vn])
+				}
+
+				mu.Lock()
+				videoActive = nil
+				audioActive = nil
+				mu.Unlock()
+				stopWatcher()
+				return vConn, firstVideo, aConn, nil
+			}
+		}
+
+		if err := checkAborted(); err != nil {
+			return nil, nil, nil, err
+		}
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-attemptCtx.Done():
+			timer.Stop()
+			if err := checkAborted(); err != nil {
+				return nil, nil, nil, err
+			}
+			return nil, nil, nil, attemptCtx.Err()
 		case <-timer.C:
 		}
 		backoff *= 2

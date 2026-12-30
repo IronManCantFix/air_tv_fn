@@ -21,6 +21,18 @@ const (
 	DefaultADBPort = 5555
 	// DefaultTVSelectEntity is the primary xiaomi_miot select entity for IR remote control.
 	DefaultTVSelectEntity = "select.remote_ir_1936366888175165441"
+	// MinBitrateMbps is the minimum allowed H.264 video bitrate in Mbps.
+	MinBitrateMbps = 2
+	// MaxBitrateMbps is the maximum allowed H.264 video bitrate in Mbps.
+	MaxBitrateMbps = 20
+	// DefaultIFrameInterval is the default keyframe interval in seconds.
+	DefaultIFrameInterval = 2
+	// BitrateModeDefault lets the TV hardware encoder pick its default rate control.
+	BitrateModeDefault = "default"
+	// BitrateModeVBR requests variable bitrate mode (Android MediaCodec BITRATE_MODE_VBR = 1).
+	BitrateModeVBR = "vbr"
+	// BitrateModeCBR requests constant bitrate mode (Android MediaCodec BITRATE_MODE_CBR = 2).
+	BitrateModeCBR = "cbr"
 )
 
 // Config holds the persisted AIR_TV application configuration.
@@ -37,12 +49,44 @@ type DeviceConfig struct {
 	ADBPort int    `json:"adb_port"`
 }
 
-// CaptureConfig controls scrcpy video capture parameters.
+// CaptureConfig controls scrcpy video and optional audio capture parameters.
 type CaptureConfig struct {
-	Resolution  string `json:"resolution"`
-	FPS         int    `json:"fps"`
-	BitrateMbps int    `json:"bitrate_mbps"`
-	Codec       string `json:"codec"`
+	Resolution     string `json:"resolution"`
+	FPS            int    `json:"fps"`
+	BitrateMbps    int    `json:"bitrate_mbps"`
+	Codec          string `json:"codec"`
+	IFrameInterval int    `json:"i_frame_interval,omitempty"`
+	BitrateMode    string `json:"bitrate_mode,omitempty"`
+	AudioEnabled   bool   `json:"audio_enabled,omitempty"`
+}
+
+// EffectiveIFrameInterval returns the configured keyframe interval or the default (2s)
+// when loading legacy configs that predate the field.
+func (c CaptureConfig) EffectiveIFrameInterval() int {
+	if c.IFrameInterval == 0 {
+		return DefaultIFrameInterval
+	}
+	return c.IFrameInterval
+}
+
+// EffectiveBitrateMode returns the configured bitrate mode or "default" for legacy configs.
+func (c CaptureConfig) EffectiveBitrateMode() string {
+	if c.BitrateMode == "" {
+		return BitrateModeDefault
+	}
+	return c.BitrateMode
+}
+
+// Normalize fills zero-value optional fields with safe defaults for backward compatibility.
+func (c *CaptureConfig) Normalize() {
+	if c.IFrameInterval == 0 {
+		c.IFrameInterval = DefaultIFrameInterval
+	}
+	if strings.TrimSpace(c.BitrateMode) == "" {
+		c.BitrateMode = BitrateModeDefault
+	} else {
+		c.BitrateMode = strings.ToLower(strings.TrimSpace(c.BitrateMode))
+	}
 }
 
 // RemoteConfig configures the Home Assistant IR remote adapter.
@@ -78,10 +122,13 @@ func Default() Config {
 			ADBPort: DefaultADBPort,
 		},
 		Capture: CaptureConfig{
-			Resolution:  "1080P",
-			FPS:         30,
-			BitrateMbps: 4,
-			Codec:       "h264",
+			Resolution:     "1080P",
+			FPS:            30,
+			BitrateMbps:    4,
+			Codec:          "h264",
+			IFrameInterval: DefaultIFrameInterval,
+			BitrateMode:    BitrateModeDefault,
+			AudioEnabled:   false,
 		},
 		Remote: RemoteConfig{
 			Enabled:  true,
@@ -188,11 +235,21 @@ func validateCapture(c CaptureConfig) error {
 	default:
 		return fmt.Errorf("invalid capture.fps %d: must be 15, 25, or 30", c.FPS)
 	}
-	if c.BitrateMbps < 2 || c.BitrateMbps > 12 {
-		return fmt.Errorf("invalid capture.bitrate_mbps %d: must be in 2..12", c.BitrateMbps)
+	if c.BitrateMbps < MinBitrateMbps || c.BitrateMbps > MaxBitrateMbps {
+		return fmt.Errorf("invalid capture.bitrate_mbps %d: must be in %d..%d", c.BitrateMbps, MinBitrateMbps, MaxBitrateMbps)
 	}
 	if c.Codec != "h264" {
 		return fmt.Errorf("invalid capture.codec %q: must be h264", c.Codec)
+	}
+	switch c.EffectiveIFrameInterval() {
+	case 2, 4, 6:
+	default:
+		return fmt.Errorf("invalid capture.i_frame_interval %d: must be 2, 4, or 6", c.IFrameInterval)
+	}
+	switch c.EffectiveBitrateMode() {
+	case BitrateModeDefault, BitrateModeVBR, BitrateModeCBR:
+	default:
+		return fmt.Errorf("invalid capture.bitrate_mode %q: must be default, vbr, or cbr", c.BitrateMode)
 	}
 	return nil
 }
@@ -373,6 +430,7 @@ func LoadWithOptions(path string, opts ValidateOptions) (Config, error) {
 	if err := dec.Decode(&cfg); err != nil {
 		return Default(), fmt.Errorf("parse config %s: %w", path, err)
 	}
+	cfg.Capture.Normalize()
 	if err := cfg.ValidateWithOptions(opts); err != nil {
 		return Default(), fmt.Errorf("validate config %s: %w", path, err)
 	}
@@ -386,6 +444,7 @@ func Save(path string, cfg Config) error {
 
 // SaveWithOptions validates with opts and atomically persists cfg to path with mode 0600.
 func SaveWithOptions(path string, cfg Config, opts ValidateOptions) error {
+	cfg.Capture.Normalize()
 	if err := cfg.ValidateWithOptions(opts); err != nil {
 		return err
 	}

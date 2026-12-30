@@ -37,8 +37,12 @@ const (
 	DefaultADBServerPort = 5038
 	// DefaultWebRTCICEUDPPort is the LAN UDP port used by MediaMTX for WebRTC ICE media.
 	DefaultWebRTCICEUDPPort = 8189
-	// MediaMTXStreamPath is the fixed MediaMTX stream path name for AIR_TV.
+	// MediaMTXStreamPath is the fixed MediaMTX stream path name for AIR_TV (WebRTC / video-only HLS).
 	MediaMTXStreamPath = "airtv"
+	// MediaMTXHLSStreamPath is the dedicated MediaMTX path carrying AAC audio for HLS when audio sync is active.
+	MediaMTXHLSStreamPath = "airtv_hls"
+	// minAudioSDKVersion is Android 11 (API 30), the minimum level supported by scrcpy audio capture.
+	minAudioSDKVersion = 30
 
 	remoteScrcpyJarPath       = "/data/local/tmp/airtv-scrcpy.jar"
 	defaultIFrameInterval     = 2
@@ -49,6 +53,7 @@ const (
 	mediamtxReadyPoll         = 25 * time.Millisecond
 	cleanupTimeout            = 3 * time.Second
 	maxLogLineBytes           = 2048
+	audioAttemptTimeout       = 8 * time.Second
 )
 
 // RealBackend implements pipeline.Backend using the real ADB, scrcpy-server,
@@ -69,8 +74,11 @@ type RealBackend struct {
 	shellProc     adb.Process
 	shellCancel   context.CancelFunc
 	rawConn       io.ReadCloser
+	audioConn     io.ReadCloser
+	audioActive   bool
 	streamCancel  context.CancelFunc
 	ffmpegStdin   io.WriteCloser
+	ffmpegAudioIn io.WriteCloser
 	ffmpegGroup   *stdinGroup
 	mtxGroup      *proc.Group
 	mtxConfigPath string
@@ -148,6 +156,13 @@ func (b *RealBackend) HLSProxy() http.Handler {
 	return b.hlsProxy
 }
 
+// AudioActive reports whether the currently running capture pipeline carries live TV audio.
+func (b *RealBackend) AudioActive() bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.audioActive
+}
+
 // TestDevice connects to ip:port over ADB and probes its authorization state.
 func (b *RealBackend) TestDevice(ctx context.Context, ip string, port int) (adb.State, error) {
 	if strings.TrimSpace(ip) == "" {
@@ -199,19 +214,120 @@ func (b *RealBackend) TakeScreenshot(ctx context.Context, cfg config.Config) ([]
 	return b.adb.ExecOut(ctx, serial, "screencap", "-p")
 }
 
+type captureAttemptSpec struct {
+	audio       bool
+	bitrateMode string
+}
+
+func buildCaptureAttempts(wantAudio bool, bitrateMode string) []captureAttemptSpec {
+	mode := strings.ToLower(strings.TrimSpace(bitrateMode))
+	if mode == "" {
+		mode = config.BitrateModeDefault
+	}
+
+	candidates := []captureAttemptSpec{
+		{audio: wantAudio, bitrateMode: mode},
+	}
+	if mode != config.BitrateModeDefault {
+		candidates = append(candidates, captureAttemptSpec{audio: wantAudio, bitrateMode: config.BitrateModeDefault})
+	}
+	if wantAudio {
+		candidates = append(candidates, captureAttemptSpec{audio: false, bitrateMode: mode})
+		if mode != config.BitrateModeDefault {
+			candidates = append(candidates, captureAttemptSpec{audio: false, bitrateMode: config.BitrateModeDefault})
+		}
+	}
+
+	out := make([]captureAttemptSpec, 0, len(candidates))
+	for _, c := range candidates {
+		dup := false
+		for _, prev := range out {
+			if prev == c {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 // StartCapture pushes scrcpy-server.jar, establishes an isolated loopback adb forward
 // keyed by a fresh random scid, launches app_process via adb shell (logging its text
-// output asynchronously), and dials the forwarded loopback TCP port for raw H.264 bytes.
+// output asynchronously), and dials the forwarded loopback TCP port for raw H.264
+// (and optional raw PCM audio on Android 11+). Lower Android versions or incompatible
+// hardware encoder flags degrade silently to video-only/default settings without errors.
 func (b *RealBackend) StartCapture(ctx context.Context, cfg config.Config) (io.ReadCloser, []byte, error) {
 	if strings.TrimSpace(cfg.Device.IP) == "" {
 		return nil, nil, errors.New("未配置电视 IP")
 	}
 
 	serial := adb.Serial(cfg.Device.IP, cfg.Device.ADBPort)
+	if err := b.adb.Push(ctx, serial, b.deps.ScrcpyServer, remoteScrcpyJarPath); err != nil {
+		return nil, nil, fmt.Errorf("push scrcpy-server.jar: %w", err)
+	}
 
+	wantAudio := cfg.Capture.AudioEnabled
+	if wantAudio {
+		if sdk, err := b.adb.SDKVersion(ctx, serial); err == nil && sdk < minAudioSDKVersion {
+			b.log.Info("device android version below Android 11; skipping audio capture silently",
+				"component", "capture", "sdk", sdk, "min_sdk", minAudioSDKVersion)
+			wantAudio = false
+		}
+	}
+
+	attempts := buildCaptureAttempts(wantAudio, cfg.Capture.EffectiveBitrateMode())
+	var lastErr error
+
+	for idx, spec := range attempts {
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+
+		attemptCtx := ctx
+		var attemptCancel context.CancelFunc
+		// Bound speculative audio/bitrate-mode attempts when a fallback remains so an
+		// unsupported TV ROM degrades promptly instead of stalling startup.
+		if idx < len(attempts)-1 && (spec.audio || spec.bitrateMode != config.BitrateModeDefault) {
+			attemptCtx, attemptCancel = context.WithTimeout(ctx, audioAttemptTimeout)
+		}
+
+		raw, firstChunk, audioConn, err := b.startCaptureOnce(attemptCtx, serial, cfg, spec)
+		if attemptCancel != nil {
+			attemptCancel()
+		}
+		if err == nil {
+			if idx > 0 {
+				b.log.Info("capture started after compatibility fallback",
+					"component", "capture", "audio", spec.audio, "bitrate_mode", spec.bitrateMode)
+			}
+			return raw, firstChunk, nil
+		}
+		_ = audioConn
+		lastErr = err
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		if idx < len(attempts)-1 {
+			b.log.Info("capture attempt with optional capability failed, degrading silently",
+				"component", "capture", "audio", spec.audio, "bitrate_mode", spec.bitrateMode, "error", err)
+		}
+	}
+
+	return nil, nil, lastErr
+}
+
+func (b *RealBackend) startCaptureOnce(
+	ctx context.Context,
+	serial string,
+	cfg config.Config,
+	spec captureAttemptSpec,
+) (io.ReadCloser, []byte, io.ReadCloser, error) {
 	scid, err := capture.GenerateSCID()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	serverArgs, err := capture.ServerArgs(capture.Options{
@@ -220,25 +336,23 @@ func (b *RealBackend) StartCapture(ctx context.Context, cfg config.Config) (io.R
 		MaxSize:            cfg.Capture.MaxSize(),
 		MaxFPS:             cfg.Capture.FPS,
 		Bitrate:            cfg.Capture.BitrateMbps * 1_000_000,
-		IFrameInterval:     defaultIFrameInterval,
+		IFrameInterval:     cfg.Capture.EffectiveIFrameInterval(),
 		RepeatFrameAfterUs: defaultRepeatFrameAfterUs,
+		BitrateMode:        spec.bitrateMode,
+		AudioEnabled:       spec.audio,
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("build scrcpy server args: %w", err)
+		return nil, nil, nil, fmt.Errorf("build scrcpy server args: %w", err)
 	}
 
 	localPort, err := b.allocPort()
 	if err != nil {
-		return nil, nil, fmt.Errorf("allocate local forward port: %w", err)
-	}
-
-	if err := b.adb.Push(ctx, serial, b.deps.ScrcpyServer, remoteScrcpyJarPath); err != nil {
-		return nil, nil, fmt.Errorf("push scrcpy-server.jar: %w", err)
+		return nil, nil, nil, fmt.Errorf("allocate local forward port: %w", err)
 	}
 
 	remoteSocket := "localabstract:scrcpy_" + scid
 	if err := b.adb.Forward(ctx, serial, localPort, remoteSocket); err != nil {
-		return nil, nil, fmt.Errorf("setup adb forward: %w", err)
+		return nil, nil, nil, fmt.Errorf("setup adb forward: %w", err)
 	}
 
 	cleanupForward := func() {
@@ -261,7 +375,7 @@ func (b *RealBackend) StartCapture(ctx context.Context, cfg config.Config) (io.R
 	if err != nil {
 		shellCancel()
 		cleanupForward()
-		return nil, nil, fmt.Errorf("start scrcpy server: %w", err)
+		return nil, nil, nil, fmt.Errorf("start scrcpy server: %w", err)
 	}
 
 	// Drain adb shell stdout/stderr into structured logs and retain the latest line
@@ -277,7 +391,16 @@ func (b *RealBackend) StartCapture(ctx context.Context, cfg config.Config) (io.R
 	}()
 
 	addr := b.dialAddr(localPort)
-	raw, firstChunk, err := capture.DialStream(ctx, addr, shellExited)
+	var (
+		raw        io.ReadCloser
+		firstChunk []byte
+		audioConn  io.ReadCloser
+	)
+	if spec.audio {
+		raw, firstChunk, audioConn, err = capture.DialAVStreams(ctx, addr, shellExited)
+	} else {
+		raw, firstChunk, err = capture.DialStream(ctx, addr, shellExited)
+	}
 	if err != nil {
 		shellCancel()
 		stopCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
@@ -285,9 +408,9 @@ func (b *RealBackend) StartCapture(ctx context.Context, cfg config.Config) (io.R
 		cancel()
 		cleanupForward()
 		if detail := scrcpyTail.Last(); detail != "" {
-			return nil, nil, fmt.Errorf("dial scrcpy stream: %w (%s)", err, detail)
+			return nil, nil, nil, fmt.Errorf("dial scrcpy stream: %w (%s)", err, detail)
 		}
-		return nil, nil, fmt.Errorf("dial scrcpy stream: %w", err)
+		return nil, nil, nil, fmt.Errorf("dial scrcpy stream: %w", err)
 	}
 
 	b.mu.Lock()
@@ -296,9 +419,11 @@ func (b *RealBackend) StartCapture(ctx context.Context, cfg config.Config) (io.R
 	b.shellProc = shellProc
 	b.shellCancel = shellCancel
 	b.rawConn = raw
+	b.audioConn = audioConn
+	b.audioActive = audioConn != nil
 	b.mu.Unlock()
 
-	return raw, firstChunk, nil
+	return raw, firstChunk, audioConn, nil
 }
 
 // StartStream starts an isolated MediaMTX instance with fresh random credentials,
@@ -346,6 +471,18 @@ func (b *RealBackend) StartStream(
 	}
 	rtmpPort, rtspPort, hlsPort, webrtcHTTPPort := ports[0], ports[1], ports[2], ports[3]
 
+	b.mu.RLock()
+	audioConn := b.audioConn
+	b.mu.RUnlock()
+	hasAudio := audioConn != nil
+
+	hlsPath := MediaMTXStreamPath
+	mtxHLSPath := ""
+	if hasAudio {
+		hlsPath = MediaMTXHLSStreamPath
+		mtxHLSPath = MediaMTXHLSStreamPath
+	}
+
 	mtxOpts := stream.MediaMTXOptions{
 		RTMPPort:         rtmpPort,
 		RTSPPort:         rtspPort,
@@ -353,6 +490,7 @@ func (b *RealBackend) StartStream(
 		WebRTCHTTPPort:   webrtcHTTPPort,
 		WebRTCICEUDPPort: b.webrtcICEUDPPort,
 		Path:             MediaMTXStreamPath,
+		HLSPath:          mtxHLSPath,
 		ReadUser:         readUser,
 		ReadPass:         readPass,
 		PublishUser:      pubUser,
@@ -391,7 +529,7 @@ func (b *RealBackend) StartStream(
 	}
 	hlsProxy, err := stream.NewHLSProxy(
 		fmt.Sprintf("http://127.0.0.1:%d", hlsPort),
-		MediaMTXStreamPath,
+		hlsPath,
 		readUser,
 		readPass,
 		reportUpstream,
@@ -432,28 +570,55 @@ func (b *RealBackend) StartStream(
 		return fmt.Errorf("mediamtx not ready: %w", err)
 	}
 
-	// Publish raw Annex B H.264 to local MediaMTX over RTSP/TCP (-c:v copy, no transcoding).
-	// RTSP carries H.264 NALUs natively over RTP without FLV/RTMP timestamp quirks.
+	// Publish raw Annex B H.264 to local MediaMTX over RTSP/TCP (-c:v copy, no video transcoding).
+	// When TV audio sync is active, publish dual RTSP outputs: Opus on /airtv (WebRTC)
+	// and AAC on /airtv_hls (broad fMP4 HLS compatibility).
 	publishURL := (&url.URL{
 		Scheme: "rtsp",
 		User:   url.UserPassword(pubUser, pubPass),
 		Host:   rtspAddr,
 		Path:   "/" + MediaMTXStreamPath,
 	}).String()
-	ffmpegArgs, err := stream.FFmpegArgs(publishURL, "rtsp")
-	if err != nil {
-		return fmt.Errorf("build ffmpeg args: %w", err)
-	}
 
-	ffGroup, ffStdin, err := startGroupWithStdin(streamCtx, b.deps.FFmpeg, ffmpegArgs, nil, ffLogW, ffLogW)
-	if err != nil {
-		return fmt.Errorf("start ffmpeg: %w", err)
+	var (
+		ffmpegArgs []string
+		ffGroup    *stdinGroup
+		ffStdin    io.WriteCloser
+		ffAudioIn  io.WriteCloser
+	)
+	if hasAudio {
+		hlsPublishURL := (&url.URL{
+			Scheme: "rtsp",
+			User:   url.UserPassword(pubUser, pubPass),
+			Host:   rtspAddr,
+			Path:   "/" + MediaMTXHLSStreamPath,
+		}).String()
+		ffmpegArgs, err = stream.FFmpegAVArgs(publishURL, hlsPublishURL)
+		if err != nil {
+			return fmt.Errorf("build ffmpeg av args: %w", err)
+		}
+		ffGroup, ffStdin, ffAudioIn, err = startGroupWithPipes(streamCtx, b.deps.FFmpeg, ffmpegArgs, nil, ffLogW, ffLogW)
+		if err != nil {
+			return fmt.Errorf("start ffmpeg av: %w", err)
+		}
+	} else {
+		ffmpegArgs, err = stream.FFmpegArgs(publishURL, "rtsp")
+		if err != nil {
+			return fmt.Errorf("build ffmpeg args: %w", err)
+		}
+		ffGroup, ffStdin, err = startGroupWithStdin(streamCtx, b.deps.FFmpeg, ffmpegArgs, nil, ffLogW, ffLogW)
+		if err != nil {
+			return fmt.Errorf("start ffmpeg: %w", err)
+		}
 	}
 
 	b.mu.Lock()
 	if streamCtx.Err() != nil {
 		b.mu.Unlock()
 		_ = ffStdin.Close()
+		if ffAudioIn != nil {
+			_ = ffAudioIn.Close()
+		}
 		stopCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 		_ = ffGroup.Stop(stopCtx)
 		cancel()
@@ -461,24 +626,42 @@ func (b *RealBackend) StartStream(
 	}
 	b.ffmpegGroup = ffGroup
 	b.ffmpegStdin = ffStdin
+	b.ffmpegAudioIn = ffAudioIn
 	b.whepProxy = whepProxy
 	b.hlsProxy = hlsProxy
 	b.streamLive = false
 	b.mu.Unlock()
 
+	if hasAudio && ffAudioIn != nil {
+		go func() {
+			defer func() {
+				_ = ffAudioIn.Close()
+				_ = audioConn.Close()
+			}()
+			if _, copyErr := io.Copy(ffAudioIn, audioConn); copyErr != nil && streamCtx.Err() == nil {
+				b.log.Info("audio pipe ended", "component", "capture", "error", copyErr)
+			}
+		}()
+	}
+
 	go b.waitStreamPublished(streamCtx, rtspPort, readUser, readPass)
 
 	var (
-		curW int
-		curH int
+		curW  int
+		curH  int
+		meter bitrateMeter
 	)
 
-	onBytes := func(_ int) {
+	onBytes := func(n int) {
+		now := time.Now()
+		kbps := meter.Add(n, now)
 		if onMetrics != nil {
 			onMetrics(pipeline.StreamMetrics{
-				ActualWidth:  curW,
-				ActualHeight: curH,
-				LastFrameAt:  time.Now(),
+				ActualWidth:       curW,
+				ActualHeight:      curH,
+				SourceBitrateKbps: kbps,
+				AudioActive:       hasAudio,
+				LastFrameAt:       now,
 			})
 		}
 	}
@@ -489,9 +672,11 @@ func (b *RealBackend) StartStream(
 			curH = h
 			if onMetrics != nil {
 				onMetrics(pipeline.StreamMetrics{
-					ActualWidth:  w,
-					ActualHeight: h,
-					LastFrameAt:  time.Now(),
+					ActualWidth:       w,
+					ActualHeight:      h,
+					SourceBitrateKbps: meter.CurrentKbps(),
+					AudioActive:       hasAudio,
+					LastFrameAt:       time.Now(),
 				})
 			}
 			return
@@ -576,7 +761,9 @@ func (b *RealBackend) Stop(ctx context.Context) error {
 	b.mu.Lock()
 	streamCancel := b.streamCancel
 	rawConn := b.rawConn
+	audioConn := b.audioConn
 	ffStdin := b.ffmpegStdin
+	ffAudioIn := b.ffmpegAudioIn
 	ffGroup := b.ffmpegGroup
 	mtxGroup := b.mtxGroup
 	mtxConfigPath := b.mtxConfigPath
@@ -587,7 +774,10 @@ func (b *RealBackend) Stop(ctx context.Context) error {
 
 	b.streamCancel = nil
 	b.rawConn = nil
+	b.audioConn = nil
+	b.audioActive = false
 	b.ffmpegStdin = nil
+	b.ffmpegAudioIn = nil
 	b.ffmpegGroup = nil
 	b.mtxGroup = nil
 	b.mtxConfigPath = ""
@@ -606,8 +796,14 @@ func (b *RealBackend) Stop(ctx context.Context) error {
 	if rawConn != nil {
 		_ = rawConn.Close()
 	}
+	if audioConn != nil {
+		_ = audioConn.Close()
+	}
 	if ffStdin != nil {
 		_ = ffStdin.Close()
+	}
+	if ffAudioIn != nil {
+		_ = ffAudioIn.Close()
 	}
 
 	var firstErr error
@@ -659,11 +855,16 @@ func (b *RealBackend) Close(ctx context.Context) error {
 func (b *RealBackend) stopStreamResources() {
 	b.mu.Lock()
 	ffStdin := b.ffmpegStdin
+	ffAudioIn := b.ffmpegAudioIn
+	audioConn := b.audioConn
 	ffGroup := b.ffmpegGroup
 	mtxGroup := b.mtxGroup
 	mtxConfigPath := b.mtxConfigPath
 	b.streamCancel = nil
 	b.ffmpegStdin = nil
+	b.ffmpegAudioIn = nil
+	b.audioConn = nil
+	b.audioActive = false
 	b.ffmpegGroup = nil
 	b.mtxGroup = nil
 	b.mtxConfigPath = ""
@@ -673,6 +874,12 @@ func (b *RealBackend) stopStreamResources() {
 
 	if ffStdin != nil {
 		_ = ffStdin.Close()
+	}
+	if ffAudioIn != nil {
+		_ = ffAudioIn.Close()
+	}
+	if audioConn != nil {
+		_ = audioConn.Close()
 	}
 
 	stopCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
@@ -965,19 +1172,40 @@ type stdinGroup struct {
 }
 
 func startGroupWithStdin(ctx context.Context, name string, args []string, env []string, out, errW io.Writer) (*stdinGroup, io.WriteCloser, error) {
+	g, stdinW, _, err := startGroupWithPipesInternal(ctx, name, args, env, out, errW, false)
+	return g, stdinW, err
+}
+
+// startGroupWithPipes starts a child process group with a writable stdin pipe (pipe:0)
+// and an extra writable pipe passed on file descriptor 3 (pipe:3) for raw PCM audio.
+func startGroupWithPipes(ctx context.Context, name string, args []string, env []string, out, errW io.Writer) (*stdinGroup, io.WriteCloser, io.WriteCloser, error) {
+	return startGroupWithPipesInternal(ctx, name, args, env, out, errW, true)
+}
+
+func startGroupWithPipesInternal(ctx context.Context, name string, args []string, env []string, out, errW io.Writer, extraAudioPipe bool) (*stdinGroup, io.WriteCloser, io.WriteCloser, error) {
 	if name == "" {
-		return nil, nil, errors.New("command name is empty")
+		return nil, nil, nil, errors.New("command name is empty")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
-		return nil, nil, fmt.Errorf("create stdin pipe: %w", err)
+		return nil, nil, nil, fmt.Errorf("create stdin pipe: %w", err)
+	}
+
+	var audioR, audioW *os.File
+	if extraAudioPipe {
+		audioR, audioW, err = os.Pipe()
+		if err != nil {
+			_ = stdinR.Close()
+			_ = stdinW.Close()
+			return nil, nil, nil, fmt.Errorf("create audio pipe: %w", err)
+		}
 	}
 
 	cmd := exec.Command(name, args...)
@@ -985,6 +1213,9 @@ func startGroupWithStdin(ctx context.Context, name string, args []string, env []
 		cmd.Env = env
 	}
 	cmd.Stdin = stdinR
+	if audioR != nil {
+		cmd.ExtraFiles = []*os.File{audioR}
+	}
 	cmd.Stdout = out
 	cmd.Stderr = errW
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -992,10 +1223,17 @@ func startGroupWithStdin(ctx context.Context, name string, args []string, env []
 	if err := cmd.Start(); err != nil {
 		_ = stdinR.Close()
 		_ = stdinW.Close()
-		return nil, nil, fmt.Errorf("start %s: %w", name, err)
+		if audioR != nil {
+			_ = audioR.Close()
+			_ = audioW.Close()
+		}
+		return nil, nil, nil, fmt.Errorf("start %s: %w", name, err)
 	}
-	// Close parent copy of read end so child observes EOF when parent closes stdinW.
+	// Close parent copies of read ends so child observes EOF when parent closes write ends.
 	_ = stdinR.Close()
+	if audioR != nil {
+		_ = audioR.Close()
+	}
 
 	g := &stdinGroup{
 		pgid: cmd.Process.Pid,
@@ -1020,7 +1258,39 @@ func startGroupWithStdin(ctx context.Context, name string, args []string, env []
 		}()
 	}
 
-	return g, stdinW, nil
+	return g, stdinW, audioW, nil
+}
+
+// bitrateMeter computes a lightweight rolling 1-second source bitrate in kbps.
+type bitrateMeter struct {
+	mu          sync.Mutex
+	windowStart time.Time
+	windowBytes int64
+	lastKbps    int
+}
+
+func (m *bitrateMeter) Add(n int, now time.Time) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.windowStart.IsZero() {
+		m.windowStart = now
+	}
+	m.windowBytes += int64(n)
+	elapsed := now.Sub(m.windowStart)
+	if elapsed >= time.Second {
+		m.lastKbps = int(float64(m.windowBytes*8) / elapsed.Seconds() / 1000.0)
+		m.windowStart = now
+		m.windowBytes = 0
+	} else if m.lastKbps == 0 && elapsed >= 250*time.Millisecond {
+		m.lastKbps = int(float64(m.windowBytes*8) / elapsed.Seconds() / 1000.0)
+	}
+	return m.lastKbps
+}
+
+func (m *bitrateMeter) CurrentKbps() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lastKbps
 }
 
 func (g *stdinGroup) Done() <-chan struct{} {

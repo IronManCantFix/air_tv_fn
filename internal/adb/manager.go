@@ -505,6 +505,24 @@ func (m *Manager) ScreenOn(ctx context.Context, serial string) (bool, error) {
 	return parseScreenOn(string(out))
 }
 
+// SDKVersion queries the Android API level (ro.build.version.sdk) of the target device.
+// Android 11 corresponds to API level 30, which is the minimum required for scrcpy audio capture.
+func (m *Manager) SDKVersion(ctx context.Context, serial string) (int, error) {
+	if serial == "" {
+		return 0, errors.New("adb: empty serial")
+	}
+	out, err := m.run(ctx, "-s", serial, "shell", "getprop", "ro.build.version.sdk")
+	if err != nil {
+		return 0, err
+	}
+	trimmed := strings.TrimSpace(string(out))
+	sdk, err := strconv.Atoi(trimmed)
+	if err != nil || sdk <= 0 {
+		return 0, fmt.Errorf("adb: invalid sdk version %q", trimmed)
+	}
+	return sdk, nil
+}
+
 func parseScreenOn(out string) (bool, error) {
 	var (
 		hasWake, wakeOn       bool

@@ -56,19 +56,24 @@ type DeviceStatus struct {
 
 // CaptureStatus describes the video capture pipeline state and parameters.
 type CaptureStatus struct {
-	Phase        string `json:"phase"`
-	Resolution   string `json:"resolution"`
-	FPS          int    `json:"fps"`
-	BitrateMbps  int    `json:"bitrateMbps"`
-	ActualWidth  int    `json:"actualWidth"`
-	ActualHeight int    `json:"actualHeight"`
-	Attempt      int    `json:"attempt"`
+	Phase             string `json:"phase"`
+	Resolution        string `json:"resolution"`
+	FPS               int    `json:"fps"`
+	BitrateMbps       int    `json:"bitrateMbps"`
+	IFrameInterval    int    `json:"iFrameInterval"`
+	BitrateMode       string `json:"bitrateMode"`
+	AudioEnabled      bool   `json:"audioEnabled"`
+	ActualWidth       int    `json:"actualWidth"`
+	ActualHeight      int    `json:"actualHeight"`
+	SourceBitrateKbps int    `json:"sourceBitrateKbps"`
+	Attempt           int    `json:"attempt"`
 }
 
-// StreamStatus describes MediaMTX stream readiness.
+// StreamStatus describes MediaMTX stream readiness and media tracks.
 type StreamStatus struct {
 	Ready bool   `json:"ready"`
 	Path  string `json:"path"`
+	Audio bool   `json:"audio"`
 }
 
 // StatusResponse is the strongly typed response payload for GET /api/v1/status.
@@ -358,6 +363,7 @@ func (s *server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			Capture:       req.Capture,
 			Remote:        req.Remote,
 		}
+		cfg.Capture.Normalize()
 		if err := cfg.Validate(); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_config", "配置参数无效，请检查电视地址、端口和采集参数")
 			return

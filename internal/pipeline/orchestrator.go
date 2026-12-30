@@ -35,11 +35,13 @@ const (
 	defaultStartupGrace          = 15 * time.Millisecond
 )
 
-// StreamMetrics carries live stream health and resolution telemetry.
+// StreamMetrics carries live stream health, bitrate, audio, and resolution telemetry.
 type StreamMetrics struct {
-	ActualWidth  int
-	ActualHeight int
-	LastFrameAt  time.Time
+	ActualWidth       int
+	ActualHeight      int
+	SourceBitrateKbps int
+	AudioActive       bool
+	LastFrameAt       time.Time
 }
 
 // Backend abstracts the underlying ADB, scrcpy, FFmpeg, and MediaMTX operations
@@ -54,14 +56,16 @@ type Backend interface {
 
 // Status is a point-in-time snapshot of the orchestrator state.
 type Status struct {
-	Phase        string
-	Desired      state.DesiredState
-	DeviceState  adb.State
-	Attempt      int
-	ActualWidth  int
-	ActualHeight int
-	LastError    string
-	UpdatedAt    time.Time
+	Phase             string
+	Desired           state.DesiredState
+	DeviceState       adb.State
+	Attempt           int
+	ActualWidth       int
+	ActualHeight      int
+	SourceBitrateKbps int
+	AudioActive       bool
+	LastError         string
+	UpdatedAt         time.Time
 }
 
 // Options tunes orchestrator timings and clock dependencies.
@@ -773,6 +777,8 @@ func (o *Orchestrator) startAttempt(ctx context.Context, cfg config.Config, abor
 	o.status.DeviceState = adb.StateConnecting
 	o.status.ActualWidth = 0
 	o.status.ActualHeight = 0
+	o.status.SourceBitrateKbps = 0
+	o.status.AudioActive = false
 	o.status.UpdatedAt = o.now()
 	o.mu.Unlock()
 
@@ -860,7 +866,7 @@ func (o *Orchestrator) startAttempt(ctx context.Context, cfg config.Config, abor
 		}
 		lastFrameMu.Unlock()
 
-		o.updateMetrics(attemptID, m.ActualWidth, m.ActualHeight)
+		o.updateMetrics(attemptID, m)
 		select {
 		case metricsReady <- struct{}{}:
 		default:
@@ -985,6 +991,8 @@ func (o *Orchestrator) monitorStream(ctx context.Context, stream *activeStream) 
 			o.status.Phase = PhaseStarting
 			o.status.ActualWidth = 0
 			o.status.ActualHeight = 0
+			o.status.SourceBitrateKbps = 0
+			o.status.AudioActive = false
 			o.status.UpdatedAt = o.now()
 			o.mu.Unlock()
 			return nil
@@ -1215,6 +1223,8 @@ func (o *Orchestrator) recordFailureAndBackoff(phase string, err error) time.Dur
 	o.status.Attempt = o.attempt
 	o.status.ActualWidth = 0
 	o.status.ActualHeight = 0
+	o.status.SourceBitrateKbps = 0
+	o.status.AudioActive = false
 	if err != nil {
 		o.status.LastError = err.Error()
 	}
@@ -1223,16 +1233,20 @@ func (o *Orchestrator) recordFailureAndBackoff(phase string, err error) time.Dur
 	return delay
 }
 
-func (o *Orchestrator) updateMetrics(attemptID uint64, width, height int) {
+func (o *Orchestrator) updateMetrics(attemptID uint64, m StreamMetrics) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.activeAttemptID != attemptID {
 		return
 	}
-	if width > 0 && height > 0 {
-		o.status.ActualWidth = width
-		o.status.ActualHeight = height
+	if m.ActualWidth > 0 && m.ActualHeight > 0 {
+		o.status.ActualWidth = m.ActualWidth
+		o.status.ActualHeight = m.ActualHeight
 	}
+	if m.SourceBitrateKbps >= 0 {
+		o.status.SourceBitrateKbps = m.SourceBitrateKbps
+	}
+	o.status.AudioActive = m.AudioActive
 	o.status.UpdatedAt = o.now()
 }
 
@@ -1297,6 +1311,8 @@ func (o *Orchestrator) setPhaseStopped() {
 	o.status.Attempt = 0
 	o.status.ActualWidth = 0
 	o.status.ActualHeight = 0
+	o.status.SourceBitrateKbps = 0
+	o.status.AudioActive = false
 	o.status.LastError = ""
 	o.status.UpdatedAt = o.now()
 	o.mu.Unlock()
@@ -1308,6 +1324,8 @@ func (o *Orchestrator) setPhaseOnShutdown() {
 	o.status.Phase = PhaseStopped
 	o.status.ActualWidth = 0
 	o.status.ActualHeight = 0
+	o.status.SourceBitrateKbps = 0
+	o.status.AudioActive = false
 	o.status.UpdatedAt = o.now()
 	o.mu.Unlock()
 }
@@ -1318,6 +1336,8 @@ func (o *Orchestrator) setPhaseScreenOff() {
 	o.status.Phase = PhaseScreenOff
 	o.status.ActualWidth = 0
 	o.status.ActualHeight = 0
+	o.status.SourceBitrateKbps = 0
+	o.status.AudioActive = false
 	o.status.LastError = ""
 	o.status.UpdatedAt = o.now()
 	o.mu.Unlock()
@@ -1332,6 +1352,8 @@ func (o *Orchestrator) setUnconfigured() {
 	o.status.Attempt = 0
 	o.status.ActualWidth = 0
 	o.status.ActualHeight = 0
+	o.status.SourceBitrateKbps = 0
+	o.status.AudioActive = false
 	o.status.LastError = "未配置电视 IP"
 	o.status.UpdatedAt = o.now()
 	o.mu.Unlock()

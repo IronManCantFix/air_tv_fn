@@ -426,6 +426,40 @@ func TestScreenOnParsing(t *testing.T) {
 	}
 }
 
+func TestSDKVersion(t *testing.T) {
+	t.Run("android 11", func(t *testing.T) {
+		r := &fakeRunner{
+			runFn: func(ctx context.Context, env []string, args ...string) ([]byte, error) {
+				return []byte("30\r\n"), nil
+			},
+		}
+		m := NewManager(5038, t.TempDir(), r)
+		sdk, err := m.SDKVersion(context.Background(), "192.168.5.20:5555")
+		if err != nil {
+			t.Fatalf("SDKVersion failed: %v", err)
+		}
+		if sdk != 30 {
+			t.Fatalf("SDKVersion = %d, want 30", sdk)
+		}
+		wantArgs := []string{"-P", "5038", "-s", "192.168.5.20:5555", "shell", "getprop", "ro.build.version.sdk"}
+		if args := r.lastCall(t).args; !reflect.DeepEqual(args, wantArgs) {
+			t.Fatalf("SDKVersion args = %v, want %v", args, wantArgs)
+		}
+	})
+
+	t.Run("invalid output", func(t *testing.T) {
+		r := &fakeRunner{
+			runFn: func(ctx context.Context, env []string, args ...string) ([]byte, error) {
+				return []byte("unknown\n"), nil
+			},
+		}
+		m := NewManager(5038, t.TempDir(), r)
+		if _, err := m.SDKVersion(context.Background(), "192.168.5.20:5555"); err == nil {
+			t.Fatal("expected error for non-numeric sdk version")
+		}
+	})
+}
+
 func TestOSRunnerRunAndStartStop(t *testing.T) {
 	r := NewOSRunner("/bin/sh")
 

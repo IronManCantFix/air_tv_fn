@@ -15,7 +15,8 @@ const MAX_CONSECUTIVE_ERRORS = 6;
 const FETCH_TIMEOUT_MS = 8000;
 
 /**
- * Parses an HLS multivariant playlist and returns the first variant.
+ * Parses an HLS multivariant playlist and returns the first variant along with
+ * any referenced external audio rendition (#EXT-X-MEDIA:TYPE=AUDIO).
  * Returns null when the text is not a multivariant playlist.
  */
 export function parseMasterPlaylist(text) {
@@ -23,18 +24,44 @@ export function parseMasterPlaylist(text) {
     return null;
   }
   const lines = text.split(/\r?\n/).map((l) => l.trim());
+  const audioByGroup = new Map();
+  let defaultAudioUri = "";
+
+  for (const line of lines) {
+    if (!line.startsWith("#EXT-X-MEDIA:")) {
+      continue;
+    }
+    if (!/TYPE=(?:"AUDIO"|AUDIO)(?:,|$)/.test(line)) {
+      continue;
+    }
+    const uriMatch = /URI="([^"]+)"/.exec(line);
+    if (!uriMatch) {
+      continue;
+    }
+    const uri = uriMatch[1];
+    const groupMatch = /GROUP-ID="([^"]+)"/.exec(line);
+    if (groupMatch) {
+      audioByGroup.set(groupMatch[1], uri);
+    }
+    if (!defaultAudioUri || /DEFAULT=YES/.test(line)) {
+      defaultAudioUri = uri;
+    }
+  }
+
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     if (!line.startsWith("#EXT-X-STREAM-INF:")) {
       continue;
     }
     const codecsMatch = /CODECS="([^"]+)"/.exec(line);
+    const audioGroupMatch = /AUDIO="([^"]+)"/.exec(line);
+    const audioUri = (audioGroupMatch && audioByGroup.get(audioGroupMatch[1])) || defaultAudioUri || "";
     for (let j = i + 1; j < lines.length; j += 1) {
       const next = lines[j];
       if (next === "" || next.startsWith("#")) {
         continue;
       }
-      return { uri: next, codecs: codecsMatch ? codecsMatch[1] : "" };
+      return { uri: next, codecs: codecsMatch ? codecsMatch[1] : "", audioUri };
     }
   }
   return null;
@@ -131,15 +158,18 @@ function sleep(ms, signal) {
 }
 
 export class MSEHLSPlayer {
-  constructor(videoEl, masterUrl, { onError, onPlaying } = {}) {
+  constructor(videoEl, masterUrl, { onError, onPlaying, onBytes } = {}) {
     this.video = videoEl;
     this.masterUrl = new URL(masterUrl, window.location.href).href;
     this.onError = onError || (() => {});
     this.onPlaying = onPlaying || (() => {});
+    this.onBytes = onBytes || (() => {});
     this.abort = new AbortController();
     this.objectUrl = "";
     this.mediaSource = null;
     this.sourceBuffer = null;
+    this.audioBuffer = null;
+    this.audioLoopStarted = false;
     this.stopped = false;
     this.playingNotified = false;
   }
@@ -171,8 +201,7 @@ export class MSEHLSPlayer {
     }
   }
 
-  waitUpdateEnd() {
-    const sb = this.sourceBuffer;
+  waitUpdateEnd(sb = this.sourceBuffer) {
     if (!sb || !sb.updating) return Promise.resolve();
     return new Promise((resolve, reject) => {
       const done = () => {
@@ -190,25 +219,30 @@ export class MSEHLSPlayer {
     });
   }
 
-  async append(data) {
-    await this.waitUpdateEnd();
+  async appendToBuffer(sb, data) {
+    if (!sb || this.stopped) return;
+    await this.waitUpdateEnd(sb);
     if (this.stopped) return;
     try {
-      this.sourceBuffer.appendBuffer(data);
+      sb.appendBuffer(data);
     } catch (err) {
       if (err && err.name === "QuotaExceededError") {
-        await this.trimBackBuffer(true);
-        await this.waitUpdateEnd();
-        this.sourceBuffer.appendBuffer(data);
+        await this.trimSingleBuffer(sb, true);
+        await this.waitUpdateEnd(sb);
+        if (this.stopped) return;
+        sb.appendBuffer(data);
       } else {
         throw err;
       }
     }
-    await this.waitUpdateEnd();
+    await this.waitUpdateEnd(sb);
   }
 
-  async trimBackBuffer(aggressive = false) {
-    const sb = this.sourceBuffer;
+  async append(data) {
+    return this.appendToBuffer(this.sourceBuffer, data);
+  }
+
+  async trimSingleBuffer(sb, aggressive = false) {
     const v = this.video;
     if (!sb || sb.updating || sb.buffered.length === 0) return;
     const keep = aggressive ? 4 : KEEP_BACK_BUFFER_S;
@@ -216,7 +250,18 @@ export class MSEHLSPlayer {
     const start = sb.buffered.start(0);
     if (removeEnd - start > 1) {
       sb.remove(start, removeEnd);
-      await this.waitUpdateEnd();
+      await this.waitUpdateEnd(sb);
+    }
+  }
+
+  async trimBackBuffer(aggressive = false) {
+    await this.trimSingleBuffer(this.sourceBuffer, aggressive);
+    if (this.audioBuffer) {
+      try {
+        await this.trimSingleBuffer(this.audioBuffer, aggressive);
+      } catch {
+        // Ignore audio buffer trim errors so video playback is never disrupted.
+      }
     }
   }
 
@@ -234,11 +279,11 @@ export class MSEHLSPlayer {
     }
   }
 
-  async openMediaSource(mime) {
+  async openMediaSource(videoMime, audioMime = "") {
     const MS = mediaSourceCtor();
     if (!MS) throw new Error("浏览器不支持 Media Source Extensions");
-    if (!MS.isTypeSupported(mime)) {
-      throw new Error(`浏览器不支持该视频编码（${mime}）`);
+    if (!MS.isTypeSupported(videoMime)) {
+      throw new Error(`浏览器不支持该视频编码（${videoMime}）`);
     }
     const ms = new MS();
     this.mediaSource = ms;
@@ -255,8 +300,65 @@ export class MSEHLSPlayer {
         resolve();
       }, { once: true });
     });
-    this.sourceBuffer = ms.addSourceBuffer(mime);
+    this.sourceBuffer = ms.addSourceBuffer(videoMime);
     this.sourceBuffer.mode = "segments";
+
+    if (audioMime && MS.isTypeSupported(audioMime)) {
+      try {
+        this.audioBuffer = ms.addSourceBuffer(audioMime);
+        this.audioBuffer.mode = "segments";
+      } catch {
+        this.audioBuffer = null;
+      }
+    }
+  }
+
+  async pollAudioLoop(audioUrl) {
+    let nextSeq = null;
+    let initLoaded = "";
+    let consecutiveErrors = 0;
+
+    while (!this.stopped && this.audioBuffer) {
+      try {
+        const mediaText = await this.fetchWithTimeout(audioUrl, true);
+        const playlist = parseMediaPlaylist(mediaText);
+        if (!playlist || playlist.segments.length === 0) {
+          await sleep(500, this.abort.signal);
+          continue;
+        }
+        if (playlist.initUri) {
+          const initUrl = new URL(playlist.initUri, audioUrl).href;
+          if (initUrl !== initLoaded) {
+            const initData = await this.fetchWithTimeout(initUrl, false);
+            if (this.stopped || !this.audioBuffer) break;
+            this.onBytes(initData.byteLength);
+            await this.appendToBuffer(this.audioBuffer, initData);
+            initLoaded = initUrl;
+            nextSeq = null;
+          }
+        }
+        nextSeq = nextSegmentSeq(playlist.segments, nextSeq);
+        for (const seg of playlist.segments) {
+          if (this.stopped || !this.audioBuffer) break;
+          if (seg.seq < nextSeq) continue;
+          const data = await this.fetchWithTimeout(new URL(seg.uri, audioUrl).href, false);
+          if (this.stopped || !this.audioBuffer) break;
+          this.onBytes(data.byteLength);
+          await this.appendToBuffer(this.audioBuffer, data);
+          nextSeq = seg.seq + 1;
+        }
+        consecutiveErrors = 0;
+        await sleep(Math.max(400, (playlist.targetDuration * 1000) / 2), this.abort.signal);
+      } catch {
+        if (this.stopped) break;
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+          // Audio track failed repeatedly; stop audio gracefully without interrupting video.
+          return;
+        }
+        await sleep(800, this.abort.signal);
+      }
+    }
   }
 
   async start() {
@@ -270,6 +372,7 @@ export class MSEHLSPlayer {
     this.removePlayingListener = () => this.video.removeEventListener("playing", onPlaying);
 
     let mediaUrl = "";
+    let audioUrl = "";
     let codecs = "";
     let errors = 0;
     let nextSeq = null;
@@ -282,11 +385,21 @@ export class MSEHLSPlayer {
           const masterText = await this.fetchWithTimeout(this.masterUrl, true);
           const variant = parseMasterPlaylist(masterText);
           mediaUrl = variant ? new URL(variant.uri, this.masterUrl).href : this.masterUrl;
+          audioUrl = variant && variant.audioUri ? new URL(variant.audioUri, this.masterUrl).href : "";
           codecs = variant ? variant.codecs : "";
         }
         if (!this.sourceBuffer) {
-          const videoCodec = (codecs.split(",").map((c) => c.trim()).find((c) => c.startsWith("avc1"))) || "avc1.640028";
-          await this.openMediaSource(`video/mp4; codecs="${videoCodec}"`);
+          const codecParts = codecs.split(",").map((c) => c.trim()).filter(Boolean);
+          const videoCodec = codecParts.find((c) => c.startsWith("avc1")) || "avc1.640028";
+          const audioCodec = audioUrl
+            ? (codecParts.find((c) => c.startsWith("mp4a") || c === "opus") || "mp4a.40.2")
+            : "";
+          const audioMime = audioCodec ? `audio/mp4; codecs="${audioCodec}"` : "";
+          await this.openMediaSource(`video/mp4; codecs="${videoCodec}"`, audioMime);
+          if (audioUrl && this.audioBuffer && !this.audioLoopStarted) {
+            this.audioLoopStarted = true;
+            this.pollAudioLoop(audioUrl);
+          }
         }
 
         const mediaText = await this.fetchWithTimeout(mediaUrl, true);
@@ -301,6 +414,7 @@ export class MSEHLSPlayer {
           if (initUrl !== initLoaded) {
             const initData = await this.fetchWithTimeout(initUrl, false);
             if (this.stopped) break;
+            this.onBytes(initData.byteLength);
             await this.append(initData);
             initLoaded = initUrl;
             nextSeq = null;
@@ -313,6 +427,7 @@ export class MSEHLSPlayer {
           if (seg.seq < nextSeq) continue;
           const data = await this.fetchWithTimeout(new URL(seg.uri, mediaUrl).href, false);
           if (this.stopped) break;
+          this.onBytes(data.byteLength);
           await this.append(data);
           nextSeq = seg.seq + 1;
           this.syncLiveEdge();
@@ -353,6 +468,7 @@ export class MSEHLSPlayer {
       this.objectUrl = "";
     }
     this.sourceBuffer = null;
+    this.audioBuffer = null;
     this.mediaSource = null;
   }
 }

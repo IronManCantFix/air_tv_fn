@@ -81,3 +81,39 @@ func TestFFmpegArgsIsCopyOnly(t *testing.T) {
 		}
 	})
 }
+
+func TestFFmpegAVArgsDualOutputCopyVideo(t *testing.T) {
+	webrtcURL := "rtsp://p_1234:secret@127.0.0.1:8554/airtv"
+	hlsURL := "rtsp://p_1234:secret@127.0.0.1:8554/airtv_hls"
+
+	args, err := FFmpegAVArgs(webrtcURL, hlsURL)
+	if err != nil {
+		t.Fatalf("FFmpegAVArgs failed: %v", err)
+	}
+	joined := strings.Join(args, " ")
+
+	for _, want := range []string{
+		"-f h264 -use_wallclock_as_timestamps 1 -i pipe:0",
+		"-f s16le -ar 48000 -ac 2 -use_wallclock_as_timestamps 1 -i pipe:3",
+		"-c:v copy -c:a libopus -b:a 128k -ar 48000 -ac 2 -application lowdelay -f rtsp -rtsp_transport tcp -pkt_size 1200 " + webrtcURL,
+		"-c:v copy -c:a aac -b:a 128k -ar 48000 -ac 2 -f rtsp -rtsp_transport tcp -pkt_size 1200 " + hlsURL,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q in ffmpeg AV args: %v", want, args)
+		}
+	}
+	for _, bad := range []string{"libx264", "libx265", "-an"} {
+		for _, a := range args {
+			if a == bad {
+				t.Errorf("unexpected %q in ffmpeg AV args: %v", bad, args)
+			}
+		}
+	}
+
+	if _, err := FFmpegAVArgs("rtsp://192.168.1.10:8554/airtv", hlsURL); err == nil {
+		t.Fatal("expected error for non-loopback webrtc publish URL")
+	}
+	if _, err := FFmpegAVArgs(webrtcURL, "rtmp://127.0.0.1:1935/airtv_hls"); err == nil {
+		t.Fatal("expected error for non-rtsp hls publish URL")
+	}
+}

@@ -175,3 +175,83 @@ export function playerActionFor(phase, streamReady, playerState) {
   }
   return "none";
 }
+
+/**
+ * Formats a bitrate measured in kbps as a human-readable Mbps or kbps string.
+ */
+export function formatBitrateKbps(kbps) {
+  const num = Number(kbps);
+  if (!Number.isFinite(num) || num <= 0) {
+    return "--";
+  }
+  if (num >= 1000) {
+    return `${(num / 1000).toFixed(2)} Mbps`;
+  }
+  return `${Math.round(num)} kbps`;
+}
+
+/**
+ * Formats a latency measured in milliseconds.
+ */
+export function formatLatencyMs(ms) {
+  const num = Number(ms);
+  if (!Number.isFinite(num) || num < 0) {
+    return "--";
+  }
+  if (num >= 1000) {
+    return `${(num / 1000).toFixed(1)} s`;
+  }
+  return `${Math.round(num)} ms`;
+}
+
+/**
+ * Builds structured key-value rows for the live player telemetry HUD.
+ */
+export function formatStatsHUD(metrics) {
+  const m = metrics && typeof metrics === "object" ? metrics : {};
+  const modeLabel = m.mode === "webrtc"
+    ? "WebRTC"
+    : m.mode === "hls"
+      ? "HLS"
+      : "未连接";
+
+  const width = Number(m.width || 0);
+  const height = Number(m.height || 0);
+  const resolution = width > 0 && height > 0 ? `${width}×${height}` : "--";
+
+  const fpsNum = Number(m.fps);
+  const fps = Number.isFinite(fpsNum) && fpsNum > 0 ? `${fpsNum.toFixed(1)} FPS` : "--";
+
+  const rows = [
+    { label: "协议", value: m.audioActive ? `${modeLabel} · 音画` : modeLabel },
+    { label: "画面", value: `${resolution} · ${fps}` },
+    { label: "接收速率", value: formatBitrateKbps(m.recvKbps) },
+    { label: "源端码率", value: formatBitrateKbps(m.sourceKbps) },
+    { label: "延迟", value: formatLatencyMs(m.latencyMs) },
+  ];
+
+  if (m.mode === "webrtc") {
+    const lost = Number(m.packetsLost);
+    const jitter = Number(m.jitterMs);
+    const parts = [];
+    if (Number.isFinite(lost) && lost >= 0) {
+      parts.push(`丢包 ${Math.round(lost)}`);
+    }
+    if (Number.isFinite(jitter) && jitter >= 0) {
+      parts.push(`抖动 ${Math.round(jitter)} ms`);
+    }
+    rows.push({ label: "网络", value: parts.length > 0 ? parts.join(" · ") : "--" });
+  } else if (m.mode === "hls") {
+    const dropped = Number(m.droppedFrames);
+    rows.push({
+      label: "掉帧",
+      value: Number.isFinite(dropped) && dropped >= 0 ? `${Math.round(dropped)} 帧` : "--",
+    });
+  }
+
+  if (m.audioActive && Number(m.audioKbps) > 0) {
+    rows.push({ label: "音频", value: formatBitrateKbps(m.audioKbps) });
+  }
+
+  return rows;
+}

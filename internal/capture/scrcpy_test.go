@@ -110,6 +110,117 @@ func TestServerArgsContainsRequired(t *testing.T) {
 	}
 }
 
+func TestServerArgsAudioAndBitrateMode(t *testing.T) {
+	opts := Options{
+		ServerVersion:      "5.2",
+		SCID:               "1a2b3c4d",
+		MaxSize:            1920,
+		MaxFPS:             30,
+		Bitrate:            16_000_000,
+		IFrameInterval:     4,
+		RepeatFrameAfterUs: 100000,
+		BitrateMode:        "vbr",
+		AudioEnabled:       true,
+	}
+
+	args, err := ServerArgs(opts)
+	if err != nil {
+		t.Fatalf("ServerArgs with audio failed: %v", err)
+	}
+
+	for _, want := range []string{
+		"audio=true",
+		"audio_codec=raw",
+		"send_device_meta=false",
+		"send_codec_meta=false",
+		"send_frame_meta=false",
+		"send_dummy_byte=true",
+		"video_bit_rate=16000000",
+		"video_codec_options=i-frame-interval=4,repeat-previous-frame-after:long=100000,bitrate-mode=1",
+	} {
+		if !slices.Contains(args, want) {
+			t.Errorf("missing %q in %v", want, args)
+		}
+	}
+	if slices.Contains(args, "raw_stream=true") {
+		t.Errorf("audio mode must not pass raw_stream=true (would disable dummy byte handshake): %v", args)
+	}
+
+	opts.BitrateMode = "cbr"
+	opts.AudioEnabled = false
+	cbrArgs, err := ServerArgs(opts)
+	if err != nil {
+		t.Fatalf("ServerArgs cbr failed: %v", err)
+	}
+	if !slices.Contains(cbrArgs, "video_codec_options=i-frame-interval=4,repeat-previous-frame-after:long=100000,bitrate-mode=2") {
+		t.Errorf("expected bitrate-mode=2 in %v", cbrArgs)
+	}
+}
+
+func TestDialAVStreamsHandshakeAndAudio(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	defer ln.Close()
+
+	wantVideo := []byte{0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28}
+	wantAudio := []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
+
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		// First accept simulates adb forward before server binds (immediate EOF).
+		if c, err := ln.Accept(); err == nil {
+			_ = c.Close()
+		}
+		// Second accept is the video socket: send 1-byte dummy byte, then wait for audio socket.
+		vConn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer vConn.Close()
+		_, _ = vConn.Write([]byte{0x00})
+
+		aConn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer aConn.Close()
+
+		_, _ = vConn.Write(wantVideo)
+		_, _ = aConn.Write(wantAudio)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	vConn, firstVideo, aConn, err := DialAVStreams(ctx, ln.Addr().String(), make(chan error, 1))
+	if err != nil {
+		t.Fatalf("DialAVStreams failed: %v", err)
+	}
+	defer vConn.Close()
+	defer aConn.Close()
+
+	restVideo, err := io.ReadAll(vConn)
+	if err != nil {
+		t.Fatalf("read remaining video: %v", err)
+	}
+	gotVideo := append(firstVideo, restVideo...)
+	if !bytes.Equal(gotVideo, wantVideo) {
+		t.Fatalf("video mismatch: got %x, want %x", gotVideo, wantVideo)
+	}
+
+	gotAudio, err := io.ReadAll(aConn)
+	if err != nil {
+		t.Fatalf("read audio: %v", err)
+	}
+	if !bytes.Equal(gotAudio, wantAudio) {
+		t.Fatalf("audio mismatch: got %x, want %x", gotAudio, wantAudio)
+	}
+	<-serverDone
+}
+
 func TestServerArgsRejectsInvalid(t *testing.T) {
 	base := Options{
 		ServerVersion:      "5.2",
@@ -134,7 +245,8 @@ func TestServerArgsRejectsInvalid(t *testing.T) {
 		{"invalid max_size", func(o *Options) { o.MaxSize = 1080 }},
 		{"invalid max_fps", func(o *Options) { o.MaxFPS = 60 }},
 		{"bitrate too low", func(o *Options) { o.Bitrate = 1_000_000 }},
-		{"bitrate too high", func(o *Options) { o.Bitrate = 16_000_000 }},
+		{"bitrate too high", func(o *Options) { o.Bitrate = 21_000_000 }},
+		{"invalid bitrate mode", func(o *Options) { o.BitrateMode = "cq" }},
 		{"negative iframe interval", func(o *Options) { o.IFrameInterval = -1 }},
 		{"negative repeat frame", func(o *Options) { o.RepeatFrameAfterUs = -10 }},
 	}

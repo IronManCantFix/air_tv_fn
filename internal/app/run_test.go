@@ -100,9 +100,11 @@ func (f *fakeRuntimeBackend) StartStream(
 			w, h = 3840, 2160
 		}
 		onMetrics(pipeline.StreamMetrics{
-			ActualWidth:  w,
-			ActualHeight: h,
-			LastFrameAt:  time.Now(),
+			ActualWidth:       w,
+			ActualHeight:      h,
+			SourceBitrateKbps: 6400,
+			AudioActive:       cfg.Capture.AudioEnabled,
+			LastFrameAt:       time.Now(),
 		})
 	}
 
@@ -254,6 +256,15 @@ func TestRunContextCancel(t *testing.T) {
 	}
 	if st.Capture.ActualWidth != 1920 || st.Capture.ActualHeight != 1080 {
 		t.Errorf("actual dimensions = %dx%d, want 1920x1080", st.Capture.ActualWidth, st.Capture.ActualHeight)
+	}
+	if st.Capture.SourceBitrateKbps != 6400 {
+		t.Errorf("sourceBitrateKbps = %d, want 6400", st.Capture.SourceBitrateKbps)
+	}
+	if st.Capture.IFrameInterval != 2 || st.Capture.BitrateMode != config.BitrateModeDefault {
+		t.Errorf("capture quality defaults = iframe:%d mode:%q, want 2/default", st.Capture.IFrameInterval, st.Capture.BitrateMode)
+	}
+	if st.Stream.Audio {
+		t.Errorf("expected stream.audio=false when AudioEnabled=false")
 	}
 
 	// Verify fnOS gateway prefix route also serves status cleanly.

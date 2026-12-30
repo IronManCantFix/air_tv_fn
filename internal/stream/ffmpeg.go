@@ -46,6 +46,61 @@ func FFmpegArgs(publishURL string, proto string) ([]string, error) {
 	return args, nil
 }
 
+// FFmpegAVArgs builds FFmpeg arguments that remux raw Annex B H.264 (pipe:0) with
+// zero video transcoding (-c:v copy) alongside raw 48kHz stereo 16-bit LE PCM
+// audio (pipe:3) into two local MediaMTX RTSP paths on 127.0.0.1:
+//   - webrtcPublishURL carries Opus audio (native WebRTC codec);
+//   - hlsPublishURL carries AAC audio (broad fMP4 HLS compatibility).
+func FFmpegAVArgs(webrtcPublishURL, hlsPublishURL string) ([]string, error) {
+	if err := validateLoopbackPublishURL(webrtcPublishURL, "rtsp"); err != nil {
+		return nil, fmt.Errorf("webrtc publish URL: %w", err)
+	}
+	if err := validateLoopbackPublishURL(hlsPublishURL, "rtsp"); err != nil {
+		return nil, fmt.Errorf("hls publish URL: %w", err)
+	}
+
+	return []string{
+		"-hide_banner",
+		"-loglevel", "warning",
+		"-thread_queue_size", "512",
+		"-fflags", "nobuffer",
+		"-probesize", "131072",
+		"-analyzeduration", "500000",
+		"-f", "h264",
+		"-use_wallclock_as_timestamps", "1",
+		"-i", "pipe:0",
+		"-thread_queue_size", "512",
+		"-f", "s16le",
+		"-ar", "48000",
+		"-ac", "2",
+		"-use_wallclock_as_timestamps", "1",
+		"-i", "pipe:3",
+		"-map", "0:v:0",
+		"-map", "1:a:0",
+		"-c:v", "copy",
+		"-c:a", "libopus",
+		"-b:a", "128k",
+		"-ar", "48000",
+		"-ac", "2",
+		"-application", "lowdelay",
+		"-f", "rtsp",
+		"-rtsp_transport", "tcp",
+		"-pkt_size", "1200",
+		webrtcPublishURL,
+		"-map", "0:v:0",
+		"-map", "1:a:0",
+		"-c:v", "copy",
+		"-c:a", "aac",
+		"-b:a", "128k",
+		"-ar", "48000",
+		"-ac", "2",
+		"-f", "rtsp",
+		"-rtsp_transport", "tcp",
+		"-pkt_size", "1200",
+		hlsPublishURL,
+	}, nil
+}
+
 func validateLoopbackPublishURL(rawURL string, expectedScheme string) error {
 	if strings.TrimSpace(rawURL) == "" || strings.ContainsAny(rawURL, " \t\r\n") {
 		return errors.New("invalid publish URL")

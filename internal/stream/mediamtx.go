@@ -18,10 +18,13 @@ type MediaMTXOptions struct {
 	WebRTCHTTPPort   int
 	WebRTCICEUDPPort int
 	Path             string
-	ReadUser         string
-	ReadPass         string
-	PublishUser      string
-	PublishPass      string
+	// HLSPath optionally declares a dedicated MediaMTX stream path for HLS
+	// (e.g. carrying AAC audio while Path carries Opus for WebRTC).
+	HLSPath     string
+	ReadUser    string
+	ReadPass    string
+	PublishUser string
+	PublishPass string
 }
 
 // ValidateMediaMTXOptions checks all ports, path, and credential fields.
@@ -54,6 +57,9 @@ func ValidateMediaMTXOptions(o MediaMTXOptions) error {
 
 	if !isSafeStreamPath(o.Path) {
 		return errors.New("invalid stream path")
+	}
+	if o.HLSPath != "" && !isSafeStreamPath(o.HLSPath) {
+		return errors.New("invalid hls stream path")
 	}
 	if !isSafeCredential(o.ReadUser) {
 		return errors.New("invalid read username")
@@ -143,6 +149,8 @@ func RenderMediaMTXConfig(o MediaMTXOptions) ([]byte, error) {
 
 	fmt.Fprintf(&buf, "srt: false\n\n")
 
+	extraHLSPath := o.HLSPath != "" && o.HLSPath != o.Path
+
 	fmt.Fprintf(&buf, "authMethod: internal\n")
 	fmt.Fprintf(&buf, "authInternalUsers:\n")
 	fmt.Fprintf(&buf, "  - user: %s\n", strconv.Quote(o.PublishUser))
@@ -151,15 +159,27 @@ func RenderMediaMTXConfig(o MediaMTXOptions) ([]byte, error) {
 	fmt.Fprintf(&buf, "    permissions:\n")
 	fmt.Fprintf(&buf, "      - action: publish\n")
 	fmt.Fprintf(&buf, "        path: %s\n", strconv.Quote(o.Path))
+	if extraHLSPath {
+		fmt.Fprintf(&buf, "      - action: publish\n")
+		fmt.Fprintf(&buf, "        path: %s\n", strconv.Quote(o.HLSPath))
+	}
 	fmt.Fprintf(&buf, "  - user: %s\n", strconv.Quote(o.ReadUser))
 	fmt.Fprintf(&buf, "    pass: %s\n", strconv.Quote(o.ReadPass))
 	fmt.Fprintf(&buf, "    ips: ['127.0.0.1']\n")
 	fmt.Fprintf(&buf, "    permissions:\n")
 	fmt.Fprintf(&buf, "      - action: read\n")
-	fmt.Fprintf(&buf, "        path: %s\n\n", strconv.Quote(o.Path))
+	fmt.Fprintf(&buf, "        path: %s\n", strconv.Quote(o.Path))
+	if extraHLSPath {
+		fmt.Fprintf(&buf, "      - action: read\n")
+		fmt.Fprintf(&buf, "        path: %s\n", strconv.Quote(o.HLSPath))
+	}
+	fmt.Fprintf(&buf, "\n")
 
 	fmt.Fprintf(&buf, "paths:\n")
 	fmt.Fprintf(&buf, "  %s: {}\n", o.Path)
+	if extraHLSPath {
+		fmt.Fprintf(&buf, "  %s: {}\n", o.HLSPath)
+	}
 
 	return buf.Bytes(), nil
 }

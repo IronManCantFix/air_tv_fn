@@ -12,8 +12,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/IronManCantFix/air_tv_fn/internal/adb"
+	"github.com/IronManCantFix/air_tv_fn/internal/config"
 )
 
 func discardLogger() *slog.Logger {
@@ -235,5 +239,255 @@ func TestStreamReadyRequiresProxyInstalled(t *testing.T) {
 	backend.streamLive = true
 	if backend.StreamReady() {
 		t.Fatal("StreamReady must be false without a WHEP proxy")
+	}
+}
+
+func TestBuildCaptureAttemptsOrder(t *testing.T) {
+	got := buildCaptureAttempts(true, config.BitrateModeVBR)
+	want := []captureAttemptSpec{
+		{audio: true, bitrateMode: "vbr"},
+		{audio: true, bitrateMode: "default"},
+		{audio: false, bitrateMode: "vbr"},
+		{audio: false, bitrateMode: "default"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("len(attempts) = %d, want %d (%+v)", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("attempt[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+
+	plain := buildCaptureAttempts(false, config.BitrateModeDefault)
+	if len(plain) != 1 || plain[0] != (captureAttemptSpec{audio: false, bitrateMode: "default"}) {
+		t.Fatalf("unexpected plain attempts: %+v", plain)
+	}
+}
+
+func TestBitrateMeterMeasuresKbps(t *testing.T) {
+	var m bitrateMeter
+	t0 := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	if got := m.Add(100_000, t0); got != 0 {
+		t.Fatalf("initial sample kbps = %d, want 0", got)
+	}
+	// 500,000 bytes over 1 second = 4,000 kbps (4 Mbps).
+	got := m.Add(400_000, t0.Add(time.Second))
+	if got != 4000 {
+		t.Fatalf("1s window kbps = %d, want 4000", got)
+	}
+	if m.CurrentKbps() != 4000 {
+		t.Fatalf("CurrentKbps = %d, want 4000", m.CurrentKbps())
+	}
+}
+
+type fakeShellProc struct {
+	waitCh chan error
+	closed atomic.Bool
+}
+
+func newFakeShellProc() *fakeShellProc {
+	return &fakeShellProc{waitCh: make(chan error, 1)}
+}
+
+func (p *fakeShellProc) Stdout() io.ReadCloser { return io.NopCloser(strings.NewReader("")) }
+func (p *fakeShellProc) Stderr() io.ReadCloser { return io.NopCloser(strings.NewReader("")) }
+func (p *fakeShellProc) Wait() error           { return <-p.waitCh }
+func (p *fakeShellProc) Stop(context.Context) error {
+	if p.closed.CompareAndSwap(false, true) {
+		p.waitCh <- nil
+	}
+	return nil
+}
+
+type captureFakeADBRunner struct {
+	mu         sync.Mutex
+	sdkVersion string
+	startCalls [][]string
+	onStart    func(args []string) (adb.Process, error)
+}
+
+func (r *captureFakeADBRunner) Run(_ context.Context, _ []string, args ...string) ([]byte, error) {
+	joined := strings.Join(args, " ")
+	if strings.Contains(joined, "getprop ro.build.version.sdk") {
+		return []byte(r.sdkVersion + "\n"), nil
+	}
+	return []byte("ok\n"), nil
+}
+
+func (r *captureFakeADBRunner) Start(_ context.Context, _ []string, args ...string) (adb.Process, error) {
+	r.mu.Lock()
+	cp := append([]string(nil), args...)
+	r.startCalls = append(r.startCalls, cp)
+	fn := r.onStart
+	r.mu.Unlock()
+	if fn != nil {
+		return fn(cp)
+	}
+	return newFakeShellProc(), nil
+}
+
+func TestStartCaptureSilentlySkipsAudioOnLowAndroidVersion(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	port := portOf(t, ln.Addr().String())
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = conn.Write([]byte{0x00, 0x00, 0x00, 0x01, 0x67, 0x64})
+		time.Sleep(500 * time.Millisecond)
+	}()
+
+	runner := &captureFakeADBRunner{sdkVersion: "28"} // Android 9 (< 11)
+	p := Paths{AppDest: t.TempDir(), HomeDir: t.TempDir(), TmpDir: t.TempDir()}
+	b := newBackendWithRunner(p, discardLogger(), runner, func() (int, error) { return port, nil })
+
+	cfg := config.Default()
+	cfg.Device.IP = "192.168.5.20"
+	cfg.Capture.AudioEnabled = true
+
+	raw, first, err := b.StartCapture(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("expected silent video-only fallback on Android 9, got err: %v", err)
+	}
+	defer b.Stop(context.Background())
+	if raw == nil || len(first) == 0 {
+		t.Fatal("expected valid video reader and first chunk")
+	}
+	if b.AudioActive() {
+		t.Fatal("expected AudioActive=false on Android 9")
+	}
+
+	runner.mu.Lock()
+	defer runner.mu.Unlock()
+	if len(runner.startCalls) != 1 {
+		t.Fatalf("expected 1 start call (direct video-only), got %d", len(runner.startCalls))
+	}
+	joined := strings.Join(runner.startCalls[0], " ")
+	if !strings.Contains(joined, "audio=false") {
+		t.Errorf("expected audio=false on Android 9, got args: %s", joined)
+	}
+}
+
+func TestStartCaptureSilentlyDegradesWhenAudioCaptureFails(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	port := portOf(t, ln.Addr().String())
+
+	var audioAttemptDone atomic.Bool
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				if !audioAttemptDone.Load() {
+					// First (audio=true) attempt failed on the device; close immediately if dialed.
+					return
+				}
+				_, _ = c.Write([]byte{0x00, 0x00, 0x00, 0x01, 0x67, 0x64})
+				time.Sleep(500 * time.Millisecond)
+			}(conn)
+		}
+	}()
+
+	runner := &captureFakeADBRunner{
+		sdkVersion: "30", // Android 11
+		onStart: func(args []string) (adb.Process, error) {
+			proc := newFakeShellProc()
+			if strings.Contains(strings.Join(args, " "), "audio=true") {
+				// Simulate TV ROM rejecting audio capture immediately.
+				proc.waitCh <- fmt.Errorf("audio capture unsupported")
+			} else {
+				audioAttemptDone.Store(true)
+			}
+			return proc, nil
+		},
+	}
+	p := Paths{AppDest: t.TempDir(), HomeDir: t.TempDir(), TmpDir: t.TempDir()}
+	b := newBackendWithRunner(p, discardLogger(), runner, func() (int, error) { return port, nil })
+
+	cfg := config.Default()
+	cfg.Device.IP = "192.168.5.20"
+	cfg.Capture.AudioEnabled = true
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	raw, first, err := b.StartCapture(ctx, cfg)
+	if err != nil {
+		t.Fatalf("expected silent fallback when audio fails, got err: %v", err)
+	}
+	defer b.Stop(context.Background())
+	if raw == nil || len(first) == 0 {
+		t.Fatal("expected valid fallback video stream")
+	}
+	if b.AudioActive() {
+		t.Fatal("expected AudioActive=false after fallback")
+	}
+	runner.mu.Lock()
+	defer runner.mu.Unlock()
+	if len(runner.startCalls) != 2 {
+		t.Fatalf("expected 2 start calls (audio then fallback video-only), got %d", len(runner.startCalls))
+	}
+}
+
+func TestStartCaptureEnablesAudioOnAndroid11(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	port := portOf(t, ln.Addr().String())
+
+	go func() {
+		vConn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer vConn.Close()
+		_, _ = vConn.Write([]byte{0x00}) // dummy byte
+		aConn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer aConn.Close()
+		_, _ = vConn.Write([]byte{0x00, 0x00, 0x00, 0x01, 0x67, 0x64})
+		_, _ = aConn.Write([]byte{0x01, 0x02, 0x03, 0x04})
+		time.Sleep(500 * time.Millisecond)
+	}()
+
+	runner := &captureFakeADBRunner{sdkVersion: "30"}
+	p := Paths{AppDest: t.TempDir(), HomeDir: t.TempDir(), TmpDir: t.TempDir()}
+	b := newBackendWithRunner(p, discardLogger(), runner, func() (int, error) { return port, nil })
+
+	cfg := config.Default()
+	cfg.Device.IP = "192.168.5.20"
+	cfg.Capture.AudioEnabled = true
+	cfg.Capture.IFrameInterval = 4
+	cfg.Capture.BitrateMode = config.BitrateModeVBR
+
+	raw, first, err := b.StartCapture(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("StartCapture with audio on Android 11 failed: %v", err)
+	}
+	defer b.Stop(context.Background())
+	if raw == nil || len(first) == 0 {
+		t.Fatal("expected valid video stream")
+	}
+	if !b.AudioActive() {
+		t.Fatal("expected AudioActive=true on Android 11")
 	}
 }

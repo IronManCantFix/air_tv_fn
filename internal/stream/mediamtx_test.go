@@ -71,6 +71,31 @@ func TestRenderConfigBindsLoopback(t *testing.T) {
 	}
 }
 
+func TestRenderConfigWithSeparateHLSPath(t *testing.T) {
+	opts := validMediaMTXOptions()
+	opts.HLSPath = "airtv_hls"
+	raw, err := RenderMediaMTXConfig(opts)
+	if err != nil {
+		t.Fatalf("RenderMediaMTXConfig with HLSPath failed: %v", err)
+	}
+	cfg := string(raw)
+	for _, want := range []string{
+		`path: "airtv"`,
+		`path: "airtv_hls"`,
+		"  airtv: {}\n",
+		"  airtv_hls: {}\n",
+	} {
+		if !strings.Contains(cfg, want) {
+			t.Errorf("rendered config missing %q:\n%s", want, cfg)
+		}
+	}
+
+	opts.HLSPath = "bad/path"
+	if _, err := RenderMediaMTXConfig(opts); err == nil {
+		t.Fatal("expected error for unsafe HLSPath")
+	}
+}
+
 func TestRenderConfigRejectsEmptyPass(t *testing.T) {
 	t.Run("empty read pass", func(t *testing.T) {
 		o := validMediaMTXOptions()

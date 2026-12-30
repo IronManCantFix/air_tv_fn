@@ -9,7 +9,11 @@ import {
   shouldRetryWebRTC,
   preferredTransport,
   playerActionFor,
+  formatBitrateKbps,
+  formatLatencyMs,
+  formatStatsHUD,
 } from "./state.mjs";
+import { parseMasterPlaylist } from "./hlsplayer.mjs";
 
 test("TestStatusLabel", () => {
   assert.equal(statusLabel("stopped"), "已停止");
@@ -142,4 +146,52 @@ test("TestPlayerActionFor", () => {
   assert.equal(playerActionFor("backoff", true, "webrtc"), "teardown");
   assert.equal(playerActionFor("stopped", false, "idle"), "none");
   assert.equal(playerActionFor("streaming", undefined, "idle"), "connect");
+});
+
+test("TestFormatStatsHelpers", () => {
+  assert.equal(formatBitrateKbps(0), "--");
+  assert.equal(formatBitrateKbps(640), "640 kbps");
+  assert.equal(formatBitrateKbps(8450), "8.45 Mbps");
+
+  assert.equal(formatLatencyMs(-1), "--");
+  assert.equal(formatLatencyMs(42.4), "42 ms");
+  assert.equal(formatLatencyMs(2450), "2.5 s");
+
+  const rows = formatStatsHUD({
+    mode: "webrtc",
+    width: 1920,
+    height: 1080,
+    fps: 29.8,
+    recvKbps: 8100,
+    sourceKbps: 8200,
+    latencyMs: 55,
+    jitterMs: 4,
+    packetsLost: 0,
+    audioActive: true,
+    audioKbps: 128,
+  });
+  assert.equal(rows[0].value, "WebRTC · 音画");
+  assert.equal(rows[1].value, "1920×1080 · 29.8 FPS");
+  assert.equal(rows[2].value, "8.10 Mbps");
+  assert.equal(rows[3].value, "8.20 Mbps");
+  assert.equal(rows[4].value, "55 ms");
+  assert.equal(rows[5].value, "丢包 0 · 抖动 4 ms");
+  assert.equal(rows[6].value, "128 kbps");
+});
+
+test("TestParseMasterPlaylistAudioTrack", () => {
+  const playlist = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:9",
+    "#EXT-X-INDEPENDENT-SEGMENTS",
+    '#EXT-X-MEDIA:TYPE="AUDIO",GROUP-ID="audio",NAME="audio",AUTOSELECT=YES,DEFAULT=YES,URI="audio1_stream.m3u8?session=abc"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=8000000,CODECS="avc1.640028,mp4a.40.2",AUDIO="audio"',
+    "video1_stream.m3u8?session=abc",
+  ].join("\n");
+
+  const variant = parseMasterPlaylist(playlist);
+  assert.ok(variant);
+  assert.equal(variant.uri, "video1_stream.m3u8?session=abc");
+  assert.equal(variant.audioUri, "audio1_stream.m3u8?session=abc");
+  assert.equal(variant.codecs, "avc1.640028,mp4a.40.2");
 });

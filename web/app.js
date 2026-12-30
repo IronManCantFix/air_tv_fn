@@ -4,9 +4,12 @@ import {
   remoteAvailability,
   formatCapture,
   remoteErrorMessage,
+  shouldRetryWebRTC,
+  preferredTransport,
+  playerActionFor,
+  formatStatsHUD,
 } from "./state.mjs";
 import { MSEHLSPlayer, isMSEHLSSupported } from "./hlsplayer.mjs";
-import { shouldRetryWebRTC, preferredTransport, playerActionFor } from "./state.mjs";
 
 // Marks requests made by this page. A cross-site page cannot set a custom header
 // without a CORS preflight, so the backend accepts writes carrying it even when the
@@ -51,6 +54,7 @@ const dom = {
 
   videoStage: document.getElementById("video-stage"),
   videoEl: document.getElementById("tv-video"),
+  statsHud: document.getElementById("stats-hud"),
   streamModeBadge: document.getElementById("stream-mode-badge"),
   videoOverlay: document.getElementById("video-overlay"),
   videoOverlayCard: document.getElementById("video-overlay-card"),
@@ -61,6 +65,13 @@ const dom = {
   videoFeedback: document.getElementById("video-feedback"),
   videoAlert: document.getElementById("video-alert"),
 
+  audioControls: document.getElementById("audio-controls"),
+  btnAudioMute: document.getElementById("btn-audio-mute"),
+  btnAudioMuteText: document.getElementById("btn-audio-mute-text"),
+  iconAudioMuted: document.getElementById("icon-audio-muted"),
+  iconAudioOn: document.getElementById("icon-audio-on"),
+  inputAudioVolume: document.getElementById("input-audio-volume"),
+  btnToggleStats: document.getElementById("btn-toggle-stats"),
   btnRefreshPlayer: document.getElementById("btn-refresh-player"),
   btnDeviceConnect: document.getElementById("btn-device-connect"),
   btnDeviceDisconnect: document.getElementById("btn-device-disconnect"),
@@ -125,6 +136,9 @@ const dom = {
   selectResolution: document.getElementById("select-resolution"),
   selectFps: document.getElementById("select-fps"),
   inputBitrate: document.getElementById("input-bitrate"),
+  selectIFrameInterval: document.getElementById("select-iframe-interval"),
+  selectBitrateMode: document.getElementById("select-bitrate-mode"),
+  inputAudioEnabled: document.getElementById("input-audio-enabled"),
   btnSaveConfig: document.getElementById("btn-save-config"),
   btnTestDevice: document.getElementById("btn-test-device"),
   btnServiceStart: document.getElementById("btn-service-start"),
@@ -192,6 +206,14 @@ const appState = {
   webrtcIssue: "", // non-empty once WebRTC media failed on this page; next attempts use HLS
   webrtcIssueAt: 0, // timestamp of that failure, so the page retries WebRTC after a while
   hlsPlayer: null,
+  playerHasAudio: false,
+  userUnmuted: false,
+  audioVolume: 0.8,
+
+  statsVisible: false,
+  statsTimer: null,
+  statsPrev: null,
+  hlsBytesLoaded: 0,
 
   logsTimer: null,
   logsBackgroundTimer: null,
@@ -355,6 +377,9 @@ function teardownPlayer(resetReconnect = true) {
   appState.playerState = "idle";
   appState.pendingMode = "";
   appState.playerDetail = "";
+  appState.playerHasAudio = false;
+  appState.statsPrev = null;
+  appState.hlsBytesLoaded = 0;
 }
 
 function waitForIceGathering(pc, timeoutMs) {
@@ -448,6 +473,8 @@ function failHLS(gen, err) {
 
 function startHLS(gen, hlsUrl) {
   webLog("warn", `改用 HLS：${hlsUrl}${appState.webrtcIssue ? `；WebRTC 失败原因：${appState.webrtcIssue}` : ""}`);
+  appState.playerHasAudio = Boolean(appState.status?.stream?.audio);
+  applyAudioPreferences();
   appState.pendingMode = "hls";
   appState.playerState = "connecting";
   appState.playerDetail = appState.webrtcIssue
@@ -462,6 +489,11 @@ function startHLS(gen, hlsUrl) {
   if (isMSEHLSSupported()) {
     const player = new MSEHLSPlayer(dom.videoEl, hlsUrl, {
       onError: (err) => failHLS(gen, err),
+      onBytes: (n) => {
+        if (gen === appState.playerGeneration) {
+          appState.hlsBytesLoaded += Number(n || 0);
+        }
+      },
     });
     appState.hlsPlayer = player;
     player.start();
@@ -568,15 +600,28 @@ async function startWebRTC(gen, whepUrl, hlsUrl) {
     fallbackToHLS(gen, reason, hlsUrl);
   }, WEBRTC_START_TIMEOUT_MS);
 
+  const audioActive = Boolean(appState.status?.stream?.audio);
+  appState.playerHasAudio = audioActive;
+  applyAudioPreferences();
+
   try {
     pc.addTransceiver("video", { direction: "recvonly" });
+    if (audioActive) {
+      pc.addTransceiver("audio", { direction: "recvonly" });
+    }
 
+    const remoteStream = new MediaStream();
     pc.ontrack = (event) => {
       if (gen !== appState.playerGeneration) return;
-      const stream = event.streams && event.streams[0]
-        ? event.streams[0]
-        : new MediaStream([event.track]);
-      dom.videoEl.srcObject = stream;
+      for (const existing of remoteStream.getTracks()) {
+        if (existing.kind === event.track.kind) {
+          remoteStream.removeTrack(existing);
+        }
+      }
+      remoteStream.addTrack(event.track);
+      if (dom.videoEl.srcObject !== remoteStream) {
+        dom.videoEl.srcObject = remoteStream;
+      }
       dom.videoEl.play().catch(() => {});
     };
 
@@ -744,8 +789,10 @@ function renderStatus(status) {
   dom.statusVersion.textContent = status?.version ? `v${status.version}` : "v--";
 
   renderDeviceControls(status);
+  renderAudioControls(status);
 
   const action = playerActionFor(phase, status?.stream?.ready, appState.playerState);
+  const streamAudio = Boolean(status?.stream?.audio);
   if (action === "connect") {
     connectPlayer();
   } else if (action === "reconnect") {
@@ -754,9 +801,298 @@ function renderStatus(status) {
     schedulePlayerReconnect();
   } else if (action === "teardown") {
     teardownPlayer(true);
+  } else if (
+    (appState.playerState === "webrtc" || appState.playerState === "hls") &&
+    streamAudio !== appState.playerHasAudio
+  ) {
+    connectPlayer(false);
   }
 
   renderVideoOverlay();
+}
+
+/* ---------------- Audio Controls & Live Telemetry HUD ---------------- */
+
+const STATS_HUD_STORAGE_KEY = "airtv.statsHud";
+const AUDIO_VOLUME_STORAGE_KEY = "airtv.volume";
+
+function readStoredBool(key, fallback = false) {
+  try {
+    const val = window.localStorage.getItem(key);
+    if (val === "1" || val === "true") return true;
+    if (val === "0" || val === "false") return false;
+  } catch {
+    // Ignore storage errors in restricted iframes.
+  }
+  return fallback;
+}
+
+function writeStoredValue(key, val) {
+  try {
+    window.localStorage.setItem(key, String(val));
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function applyAudioPreferences() {
+  const hasAudio = Boolean(appState.status?.stream?.audio);
+  dom.videoEl.volume = appState.audioVolume;
+  // Autoplay requires starting muted; only unmute after explicit user gesture on this page.
+  dom.videoEl.muted = !hasAudio || !appState.userUnmuted;
+  updateAudioButtons();
+}
+
+function updateAudioButtons() {
+  if (!dom.btnAudioMute) return;
+  const muted = dom.videoEl.muted || dom.videoEl.volume === 0;
+  dom.btnAudioMute.setAttribute("aria-pressed", muted ? "false" : "true");
+  dom.btnAudioMute.setAttribute("aria-label", muted ? "取消静音" : "静音");
+  if (dom.btnAudioMuteText) {
+    dom.btnAudioMuteText.textContent = muted ? "静音" : "声音";
+  }
+  if (dom.iconAudioMuted) dom.iconAudioMuted.hidden = !muted;
+  if (dom.iconAudioOn) dom.iconAudioOn.hidden = muted;
+  if (dom.inputAudioVolume) {
+    dom.inputAudioVolume.value = String(Math.round(appState.audioVolume * 100));
+  }
+}
+
+function renderAudioControls(status) {
+  if (!dom.audioControls) return;
+  const hasAudio = Boolean(status?.stream?.audio) && status?.capture?.phase === "streaming";
+  dom.audioControls.hidden = !hasAudio;
+  if (!hasAudio) {
+    dom.videoEl.muted = true;
+  }
+  updateAudioButtons();
+}
+
+function toggleAudioMute() {
+  if (!appState.status?.stream?.audio) return;
+  if (dom.videoEl.muted || dom.videoEl.volume === 0) {
+    if (appState.audioVolume <= 0) {
+      appState.audioVolume = 0.8;
+      writeStoredValue(AUDIO_VOLUME_STORAGE_KEY, appState.audioVolume);
+    }
+    appState.userUnmuted = true;
+    dom.videoEl.volume = appState.audioVolume;
+    dom.videoEl.muted = false;
+    dom.videoEl.play().catch(() => {});
+  } else {
+    appState.userUnmuted = false;
+    dom.videoEl.muted = true;
+  }
+  updateAudioButtons();
+}
+
+function handleAudioVolumeChange() {
+  if (!dom.inputAudioVolume) return;
+  const vol = Math.max(0, Math.min(1, Number(dom.inputAudioVolume.value) / 100));
+  appState.audioVolume = vol;
+  writeStoredValue(AUDIO_VOLUME_STORAGE_KEY, vol);
+  dom.videoEl.volume = vol;
+  if (vol > 0 && appState.status?.stream?.audio) {
+    appState.userUnmuted = true;
+    dom.videoEl.muted = false;
+    dom.videoEl.play().catch(() => {});
+  } else {
+    appState.userUnmuted = false;
+    dom.videoEl.muted = true;
+  }
+  updateAudioButtons();
+}
+
+function renderStatsRows(rows) {
+  if (!dom.statsHud) return;
+  dom.statsHud.textContent = "";
+  for (const row of rows) {
+    const line = document.createElement("div");
+    line.className = "stats-hud-row";
+    const label = document.createElement("span");
+    label.className = "stats-hud-label";
+    label.textContent = row.label;
+    const val = document.createElement("span");
+    val.className = "stats-hud-val";
+    val.textContent = row.value;
+    line.append(label, val);
+    dom.statsHud.append(line);
+  }
+}
+
+async function samplePlayerStats() {
+  if (!appState.statsVisible || !dom.statsHud) return;
+
+  const mode = appState.playerState === "webrtc" || appState.playerState === "hls"
+    ? appState.playerState
+    : "idle";
+  const now = performance.now();
+  const status = appState.status;
+  const sourceKbps = Number(status?.capture?.sourceBitrateKbps || 0);
+  const audioActive = Boolean(status?.stream?.audio);
+
+  const metrics = {
+    mode,
+    width: dom.videoEl.videoWidth || Number(status?.capture?.actualWidth || 0),
+    height: dom.videoEl.videoHeight || Number(status?.capture?.actualHeight || 0),
+    fps: 0,
+    recvKbps: 0,
+    sourceKbps,
+    latencyMs: -1,
+    jitterMs: -1,
+    packetsLost: -1,
+    droppedFrames: -1,
+    audioActive,
+    audioKbps: 0,
+  };
+
+  if (mode === "webrtc" && appState.pc && typeof appState.pc.getStats === "function") {
+    try {
+      const report = await appState.pc.getStats();
+      let videoInbound = null;
+      let audioInbound = null;
+      let selectedPair = null;
+
+      report.forEach((stat) => {
+        if (stat.type === "inbound-rtp" && !stat.isRemote) {
+          if (stat.kind === "video" || stat.mediaType === "video") {
+            videoInbound = stat;
+          } else if (stat.kind === "audio" || stat.mediaType === "audio") {
+            audioInbound = stat;
+          }
+        } else if (stat.type === "candidate-pair" && (stat.nominated || stat.state === "succeeded")) {
+          if (!selectedPair || stat.nominated) {
+            selectedPair = stat;
+          }
+        }
+      });
+
+      const prev = appState.statsPrev && appState.statsPrev.mode === "webrtc" ? appState.statsPrev : null;
+      const dtSec = prev ? Math.max(0.1, (now - prev.ts) / 1000) : 0;
+
+      if (videoInbound) {
+        if (videoInbound.frameWidth > 0 && videoInbound.frameHeight > 0) {
+          metrics.width = videoInbound.frameWidth;
+          metrics.height = videoInbound.frameHeight;
+        }
+        if (Number.isFinite(videoInbound.framesPerSecond) && videoInbound.framesPerSecond > 0) {
+          metrics.fps = videoInbound.framesPerSecond;
+        } else if (prev && dtSec > 0 && Number.isFinite(videoInbound.framesDecoded)) {
+          const df = videoInbound.framesDecoded - prev.framesDecoded;
+          if (df >= 0) metrics.fps = df / dtSec;
+        }
+        if (prev && dtSec > 0 && Number.isFinite(videoInbound.bytesReceived)) {
+          const db = videoInbound.bytesReceived - prev.videoBytes;
+          if (db >= 0) metrics.recvKbps = (db * 8) / dtSec / 1000;
+        }
+        if (Number.isFinite(videoInbound.packetsLost)) {
+          metrics.packetsLost = videoInbound.packetsLost;
+        }
+        if (Number.isFinite(videoInbound.jitter)) {
+          metrics.jitterMs = videoInbound.jitter * 1000;
+        }
+
+        let jbMs = 0;
+        if (
+          prev &&
+          Number.isFinite(videoInbound.jitterBufferDelay) &&
+          Number.isFinite(videoInbound.jitterBufferEmittedCount)
+        ) {
+          const dDelay = videoInbound.jitterBufferDelay - prev.jbDelay;
+          const dCount = videoInbound.jitterBufferEmittedCount - prev.jbCount;
+          if (dDelay >= 0 && dCount > 0) {
+            jbMs = (dDelay / dCount) * 1000;
+          }
+        } else if (
+          Number.isFinite(videoInbound.jitterBufferDelay) &&
+          videoInbound.jitterBufferEmittedCount > 0
+        ) {
+          jbMs = (videoInbound.jitterBufferDelay / videoInbound.jitterBufferEmittedCount) * 1000;
+        }
+
+        const rttMs = selectedPair && Number.isFinite(selectedPair.currentRoundTripTime)
+          ? (selectedPair.currentRoundTripTime * 1000) / 2
+          : 0;
+        if (rttMs > 0 || jbMs > 0) {
+          metrics.latencyMs = rttMs + jbMs;
+        }
+      }
+
+      if (audioInbound && prev && dtSec > 0 && Number.isFinite(audioInbound.bytesReceived)) {
+        const dab = audioInbound.bytesReceived - prev.audioBytes;
+        if (dab >= 0) metrics.audioKbps = (dab * 8) / dtSec / 1000;
+      }
+
+      appState.statsPrev = {
+        mode: "webrtc",
+        ts: now,
+        videoBytes: videoInbound?.bytesReceived || 0,
+        audioBytes: audioInbound?.bytesReceived || 0,
+        framesDecoded: videoInbound?.framesDecoded || 0,
+        jbDelay: videoInbound?.jitterBufferDelay || 0,
+        jbCount: videoInbound?.jitterBufferEmittedCount || 0,
+      };
+    } catch {
+      // Ignore transient getStats errors during peer teardown.
+    }
+  } else if (mode === "hls") {
+    const prev = appState.statsPrev && appState.statsPrev.mode === "hls" ? appState.statsPrev : null;
+    const dtSec = prev ? Math.max(0.1, (now - prev.ts) / 1000) : 0;
+
+    let totalFrames = 0;
+    let droppedFrames = -1;
+    if (typeof dom.videoEl.getVideoPlaybackQuality === "function") {
+      const q = dom.videoEl.getVideoPlaybackQuality();
+      totalFrames = q.totalVideoFrames || 0;
+      droppedFrames = q.droppedVideoFrames || 0;
+    }
+    if (prev && dtSec > 0 && totalFrames >= prev.totalFrames) {
+      metrics.fps = (totalFrames - prev.totalFrames) / dtSec;
+    }
+    metrics.droppedFrames = droppedFrames;
+
+    if (prev && dtSec > 0 && appState.hlsBytesLoaded >= prev.hlsBytes) {
+      metrics.recvKbps = ((appState.hlsBytesLoaded - prev.hlsBytes) * 8) / dtSec / 1000;
+    }
+
+    const buf = dom.videoEl.buffered;
+    if (buf && buf.length > 0) {
+      const lagSec = buf.end(buf.length - 1) - dom.videoEl.currentTime;
+      if (Number.isFinite(lagSec) && lagSec >= 0) {
+        metrics.latencyMs = lagSec * 1000;
+      }
+    }
+
+    appState.statsPrev = {
+      mode: "hls",
+      ts: now,
+      totalFrames,
+      hlsBytes: appState.hlsBytesLoaded,
+    };
+  } else {
+    appState.statsPrev = null;
+  }
+
+  renderStatsRows(formatStatsHUD(metrics));
+}
+
+function setStatsVisible(visible) {
+  appState.statsVisible = Boolean(visible);
+  writeStoredValue(STATS_HUD_STORAGE_KEY, appState.statsVisible ? "1" : "0");
+  if (dom.statsHud) {
+    dom.statsHud.hidden = !appState.statsVisible;
+  }
+  if (dom.btnToggleStats) {
+    dom.btnToggleStats.setAttribute("aria-pressed", appState.statsVisible ? "true" : "false");
+  }
+  if (appState.statsTimer) {
+    clearInterval(appState.statsTimer);
+    appState.statsTimer = null;
+  }
+  if (appState.statsVisible) {
+    samplePlayerStats();
+    appState.statsTimer = setInterval(samplePlayerStats, 1000);
+  }
 }
 
 async function pollStatus() {
@@ -1006,6 +1342,17 @@ function populateConfigForm(cfg) {
     if (bitrate) {
       dom.inputBitrate.value = String(bitrate);
     }
+    const iframeInterval = cfg.capture.i_frame_interval ?? cfg.capture.iFrameInterval ?? 2;
+    if (dom.selectIFrameInterval) {
+      dom.selectIFrameInterval.value = String(iframeInterval || 2);
+    }
+    const bitrateMode = cfg.capture.bitrate_mode ?? cfg.capture.bitrateMode ?? "default";
+    if (dom.selectBitrateMode) {
+      dom.selectBitrateMode.value = bitrateMode || "default";
+    }
+    if (dom.inputAudioEnabled) {
+      dom.inputAudioEnabled.checked = Boolean(cfg.capture.audio_enabled ?? cfg.capture.audioEnabled);
+    }
   }
   if (cfg.remote) {
     dom.inputHaUrl.value = cfg.remote.ha_base_url ?? cfg.remote.haBaseUrl ?? "";
@@ -1031,13 +1378,16 @@ async function handleSaveCaptureConfig(event) {
   const resolution = dom.selectResolution.value;
   const fps = Number.parseInt(dom.selectFps.value, 10);
   const bitrateMbps = Number.parseInt(dom.inputBitrate.value, 10);
+  const iFrameInterval = dom.selectIFrameInterval ? Number.parseInt(dom.selectIFrameInterval.value, 10) : 2;
+  const bitrateMode = dom.selectBitrateMode ? dom.selectBitrateMode.value : "default";
+  const audioEnabled = dom.inputAudioEnabled ? Boolean(dom.inputAudioEnabled.checked) : false;
 
   if (!Number.isInteger(adbPort) || adbPort < 1 || adbPort > 65535) {
     showAlert(dom.captureError, "ADB 端口必须在 1 到 65535 之间。");
     return;
   }
-  if (!Number.isInteger(bitrateMbps) || bitrateMbps < 2 || bitrateMbps > 12) {
-    showAlert(dom.captureError, "码率必须在 2 到 12 Mbps 之间。");
+  if (!Number.isInteger(bitrateMbps) || bitrateMbps < 2 || bitrateMbps > 20) {
+    showAlert(dom.captureError, "码率必须在 2 到 20 Mbps 之间。");
     return;
   }
 
@@ -1056,6 +1406,9 @@ async function handleSaveCaptureConfig(event) {
       fps,
       bitrate_mbps: bitrateMbps,
       codec: "h264",
+      i_frame_interval: iFrameInterval,
+      bitrate_mode: bitrateMode,
+      audio_enabled: audioEnabled,
     },
   };
 
@@ -1875,6 +2228,15 @@ function bindEvents() {
 
   dom.btnDeviceConnect.addEventListener("click", handleDeviceConnect);
   dom.btnDeviceDisconnect.addEventListener("click", handleDeviceDisconnect);
+  if (dom.btnAudioMute) {
+    dom.btnAudioMute.addEventListener("click", toggleAudioMute);
+  }
+  if (dom.inputAudioVolume) {
+    dom.inputAudioVolume.addEventListener("input", handleAudioVolumeChange);
+  }
+  if (dom.btnToggleStats) {
+    dom.btnToggleStats.addEventListener("click", () => setStatsVisible(!appState.statsVisible));
+  }
   dom.btnRefreshPlayer.addEventListener("click", () => connectPlayer(true));
   dom.btnOverlayRetry.addEventListener("click", () => connectPlayer(true));
   for (const evt of ["loadeddata", "playing", "resize", "timeupdate"]) {
@@ -1996,12 +2358,25 @@ function bindEvents() {
       clearInterval(appState.logsBackgroundTimer);
       appState.logsBackgroundTimer = null;
     }
+    if (appState.statsTimer) {
+      clearInterval(appState.statsTimer);
+      appState.statsTimer = null;
+    }
     teardownPlayer(true);
   });
 }
 
 async function init() {
+  try {
+    const savedVol = Number(window.localStorage.getItem(AUDIO_VOLUME_STORAGE_KEY));
+    if (Number.isFinite(savedVol) && savedVol >= 0 && savedVol <= 1) {
+      appState.audioVolume = savedVol;
+    }
+  } catch {
+    // Ignore storage errors.
+  }
   bindEvents();
+  setStatsVisible(readStoredBool(STATS_HUD_STORAGE_KEY, false));
   await Promise.all([loadConfig(), loadRemote(), pollStatus()]);
   appState.statusTimer = setInterval(pollStatus, POLL_INTERVAL_MS);
   appState.logsBackgroundTimer = setInterval(pollLogsForErrors, LOG_PANEL_BACKGROUND_MS);

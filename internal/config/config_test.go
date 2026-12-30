@@ -88,9 +88,47 @@ func TestValidateRejectsCapture(t *testing.T) {
 
 	t.Run("bad_bitrate_high", func(t *testing.T) {
 		cfg := Default()
-		cfg.Capture.BitrateMbps = 13
+		cfg.Capture.BitrateMbps = 21
 		if err := cfg.Validate(); err == nil {
 			t.Fatal("expected error for high bitrate")
+		}
+	})
+
+	t.Run("valid_bitrate_20", func(t *testing.T) {
+		cfg := Default()
+		cfg.Capture.BitrateMbps = 20
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected 20 Mbps to be valid, got: %v", err)
+		}
+	})
+
+	t.Run("bad_iframe_interval", func(t *testing.T) {
+		cfg := Default()
+		cfg.Capture.IFrameInterval = 3
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected error for invalid i_frame_interval")
+		}
+	})
+
+	t.Run("valid_iframe_and_bitrate_mode", func(t *testing.T) {
+		for _, iv := range []int{2, 4, 6} {
+			for _, mode := range []string{BitrateModeDefault, BitrateModeVBR, BitrateModeCBR} {
+				cfg := Default()
+				cfg.Capture.IFrameInterval = iv
+				cfg.Capture.BitrateMode = mode
+				cfg.Capture.AudioEnabled = true
+				if err := cfg.Validate(); err != nil {
+					t.Fatalf("expected iv=%d mode=%q valid, got: %v", iv, mode, err)
+				}
+			}
+		}
+	})
+
+	t.Run("bad_bitrate_mode", func(t *testing.T) {
+		cfg := Default()
+		cfg.Capture.BitrateMode = "cq"
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected error for invalid bitrate_mode")
 		}
 	})
 
@@ -312,5 +350,45 @@ func TestAffectsCapture(t *testing.T) {
 	captureChanged.Capture.BitrateMbps = 8
 	if !AffectsCapture(base, captureChanged) {
 		t.Fatal("expected capture bitrate change to return AffectsCapture=true")
+	}
+
+	audioChanged := base
+	audioChanged.Capture.AudioEnabled = true
+	if !AffectsCapture(base, audioChanged) {
+		t.Fatal("expected capture audio_enabled change to return AffectsCapture=true")
+	}
+
+	modeChanged := base
+	modeChanged.Capture.BitrateMode = BitrateModeVBR
+	if !AffectsCapture(base, modeChanged) {
+		t.Fatal("expected capture bitrate_mode change to return AffectsCapture=true")
+	}
+}
+
+func TestLoadLegacyConfigNormalizesOptionalCaptureFields(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	legacyJSON := `{
+  "schema_version": 1,
+  "device": { "ip": "192.168.5.20", "adb_port": 5555 },
+  "capture": { "resolution": "1080P", "fps": 30, "bitrate_mbps": 4, "codec": "h264" },
+  "remote": { "enabled": true, "provider": "home_assistant", "ha_base_url": "", "actions": {} }
+}`
+	if err := os.WriteFile(path, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write legacy config: %v", err)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load legacy config failed: %v", err)
+	}
+	if cfg.Capture.IFrameInterval != DefaultIFrameInterval {
+		t.Fatalf("IFrameInterval = %d, want %d", cfg.Capture.IFrameInterval, DefaultIFrameInterval)
+	}
+	if cfg.Capture.BitrateMode != BitrateModeDefault {
+		t.Fatalf("BitrateMode = %q, want %q", cfg.Capture.BitrateMode, BitrateModeDefault)
+	}
+	if cfg.Capture.AudioEnabled {
+		t.Fatal("expected AudioEnabled to default to false")
 	}
 }
