@@ -842,8 +842,10 @@ func (s *server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	res, err := s.deps.ApplySelfUpdate(r.Context())
 	if err != nil {
 		switch {
-		case errors.Is(err, ErrUpdateInProgress):
+		case errors.Is(err, ErrUpdateInProgress) || errors.Is(err, update.ErrApplyInProgress):
 			writeError(w, http.StatusConflict, "update_busy", "更新正在进行中，请稍候")
+		case errors.Is(err, update.ErrNoUpdate):
+			writeError(w, http.StatusConflict, "update_no_update", "当前已是最新版本，无需更新")
 		case errors.Is(err, update.ErrSelfUpdateUnavailable):
 			writeError(w, http.StatusConflict, "update_unsupported", "当前安装方式不支持一键更新，"+"请下载 .fpk 覆盖安装")
 		case errors.Is(err, update.ErrNoSelfUpdateAsset):

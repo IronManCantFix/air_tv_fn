@@ -1,6 +1,6 @@
-# AIR_TV
+# 电视投屏（AIR_TV）
 
-**AIR_TV** 是一款运行在**飞牛 NAS（fnOS x86_64）**上的原生应用：由 NAS 在后台通过局域网 ADB 独立连接家里的安卓电视，利用 `scrcpy-server` 实时采集电视屏幕 H.264 码流，经 FFmpeg 无转码封装与 MediaMTX 分发，让你在飞牛桌面浏览器中直接实时观看电视画面；同时提供基于 **Home Assistant + 小爱音箱 Pro** 的电视红外遥控面板。
+**电视投屏**（技术/项目代号：AIR_TV）是一款运行在**飞牛 NAS（fnOS x86_64）**上的原生应用：由 NAS 在后台通过局域网 ADB 独立连接家里的安卓电视，利用 `scrcpy-server` 实时采集电视屏幕 H.264 码流，经 FFmpeg 无转码封装与 MediaMTX 分发，让你在飞牛桌面浏览器中直接实时观看电视画面；同时提供基于 **Home Assistant + 小爱音箱 Pro** 的电视红外遥控面板。
 
 - **无需电脑长期开机**：采集与推流完全运行在飞牛 NAS 后台，关闭浏览器页面不影响后台采集。
 - **电视端零 APK 安装**：不安装任何电视端应用；仅临时推送约 100 KB 的官方 `scrcpy-server.jar` 到 `/data/local/tmp`，停止即销毁。
@@ -49,14 +49,14 @@
 
 1. 前往 [GitHub Releases](https://github.com/IronManCantFix/air_tv_fn/releases) 下载最新 `.fpk` 安装包（测试期可直接使用 `preview` 预发布包）及对应的 `.sha256` 校验文件。
 2. 在飞牛 fnOS **应用中心 → 手动安装** 上传 `.fpk` 完成安装。
-3. 从飞牛桌面打开 **AIR_TV**（入口走统一网关 `/app/airtv/`）。
+3. 从飞牛桌面打开 **电视投屏**（入口走统一网关 `/app/airtv/`）。
 
 > 说明：无签名预发布包在安装时可能提示“第三方/未签名应用”，仅用于个人 NAS 自测；正式签名发布需配置飞牛开发者证书 Secret（见下方流水线说明）。
 
 ### 2. 配置电视连接
 
 1. 在安卓电视的 **系统设置 → 关于本机** 连续点击版本号开启“开发者选项”，并打开 **网络调试 / ADB 调试**。
-2. 在 AIR_TV 页面下方「设置 → 电视连接与采集」填写电视的局域网 IP 与 ADB 端口（默认 `5555`），点击 **保存采集配置** 或 **测试电视连接**。
+2. 在电视投屏页面下方「设置 → 电视连接与采集」填写电视的局域网 IP 与 ADB 端口（默认 `5555`），点击 **保存采集配置** 或 **测试电视连接**。
 3. 首次连接时，请在**电视屏幕上确认「允许 USB 调试」**（建议勾选始终允许此设备）。
 
 ### 3. 配置 Home Assistant 电视遥控（可选）
@@ -65,7 +65,7 @@
    - 推荐：`xiaomi_miot` 云账号集成（按 `filter_did: include` 仅筛选小爱音箱 Pro），生成含 58 个选项的 `select.remote_ir_<did>` 实体（完整支持方向键、确认、返回、主页、菜单）；
    - 兼容：`xiaomi_home` 的 `button.press` / `number.set_value` 实体（可在 `config.json` 中自定义动作映射）。
 2. 在 Home Assistant 用户资料页生成**长期访问令牌（Long-Lived Access Token）**。
-3. 在 AIR_TV「设置 → 电视遥控 / Home Assistant」填入 HA 地址（如 `http://192.168.5.100:8123`）和访问令牌，保存并点击 **测试 HA 连接**。
+3. 在电视投屏「设置 → 电视遥控 / Home Assistant」填入 HA 地址（如 `http://192.168.5.100:8123`）和访问令牌，保存并点击 **测试 HA 连接**。
 
 > 注意：红外发射是单向无状态的，页面仅反馈“已提交到 HA”，不会猜测电视当前是否已开机或已静音；命令超时不自动重试，避免重复触发电源/确认键。
 
@@ -104,8 +104,8 @@ go vet ./...
 # 运行全部 Go 单元测试与集成测试（带竞态检测）
 go test -race ./...
 
-# 运行前端纯函数测试
-node --test web/state.test.mjs
+# 运行全部前端 Node.js 测试
+node --test web/*.test.mjs
 
 # 运行脚本语法、Phase 0 辅助脚本与版本锁定检查
 bash -n packaging/fnos/airtv/cmd/* scripts/*.sh

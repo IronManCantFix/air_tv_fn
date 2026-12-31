@@ -32,7 +32,6 @@ const (
 	defaultScreenOffPollInterval = 10 * time.Second
 	defaultStopTimeout           = 5 * time.Second
 	defaultScreenOnTimeout       = 5 * time.Second
-	defaultStartupGrace          = 15 * time.Millisecond
 )
 
 // StreamMetrics carries live stream health, bitrate, audio, and resolution telemetry.
@@ -50,7 +49,7 @@ type Backend interface {
 	Connect(ctx context.Context, cfg config.Config) (adb.State, error)
 	ScreenOn(ctx context.Context, cfg config.Config) (bool, error)
 	StartCapture(ctx context.Context, cfg config.Config) (io.ReadCloser, []byte, error)
-	StartStream(ctx context.Context, cfg config.Config, firstChunk []byte, raw io.ReadCloser, onMetrics func(StreamMetrics), onResolutionChange func()) error
+	StartStream(ctx context.Context, cfg config.Config, firstChunk []byte, raw io.ReadCloser, onReady func(), onMetrics func(StreamMetrics), onResolutionChange func()) error
 	Stop(ctx context.Context) error
 }
 
@@ -848,9 +847,19 @@ func (o *Orchestrator) startAttempt(ctx context.Context, cfg config.Config, abor
 	startedAt := o.now()
 	lastFrameAt := startedAt
 
-	metricsReady := make(chan struct{}, 1)
+	readyCh := make(chan struct{}, 1)
 	resChangeCh := make(chan struct{}, 1)
 	streamErrCh := make(chan error, 1)
+
+	onReady := func() {
+		if stopped.Load() {
+			return
+		}
+		select {
+		case readyCh <- struct{}{}:
+		default:
+		}
+	}
 
 	onMetrics := func(m StreamMetrics) {
 		if stopped.Load() {
@@ -867,10 +876,6 @@ func (o *Orchestrator) startAttempt(ctx context.Context, cfg config.Config, abor
 		lastFrameMu.Unlock()
 
 		o.updateMetrics(attemptID, m)
-		select {
-		case metricsReady <- struct{}{}:
-		default:
-		}
 	}
 
 	onResolutionChange := func() {
@@ -883,18 +888,9 @@ func (o *Orchestrator) startAttempt(ctx context.Context, cfg config.Config, abor
 		}
 	}
 
-	streamEntered := make(chan struct{})
 	go func() {
-		close(streamEntered)
-		streamErrCh <- o.backend.StartStream(attemptCtx, cfg, firstChunk, raw, onMetrics, onResolutionChange)
+		streamErrCh <- o.backend.StartStream(attemptCtx, cfg, firstChunk, raw, onReady, onMetrics, onResolutionChange)
 	}()
-
-	<-streamEntered
-
-	// Confirm StartStream is alive (either via first metrics or surviving a short
-	// startup grace without immediate failure) before claiming PhaseStreaming.
-	graceTimer := time.NewTimer(defaultStartupGrace)
-	defer graceTimer.Stop()
 
 	select {
 	case streamErr := <-streamErrCh:
@@ -913,22 +909,11 @@ func (o *Orchestrator) startAttempt(ctx context.Context, cfg config.Config, abor
 		stopped.Store(true)
 		o.teardownRawStream(attemptID, attemptCancel, streamErrCh)
 		return nil, "", attemptCtx.Err()
-	case <-metricsReady:
-	case <-graceTimer.C:
-		select {
-		case streamErr := <-streamErrCh:
-			wasCanceled := attemptCtx.Err() != nil
+	case <-readyCh:
+		if attemptCtx.Err() != nil {
 			stopped.Store(true)
-			o.clearActiveAttempt(attemptID, attemptCancel)
-			o.stopBackendSafe()
-			if wasCanceled {
-				return nil, "", attemptCtx.Err()
-			}
-			if streamErr == nil {
-				streamErr = errors.New("stream exited before becoming ready")
-			}
-			return nil, PhaseBackoff, streamErr
-		default:
+			o.teardownRawStream(attemptID, attemptCancel, streamErrCh)
+			return nil, "", attemptCtx.Err()
 		}
 	}
 

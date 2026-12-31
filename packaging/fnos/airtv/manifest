@@ -1,6 +1,6 @@
 appname=airtv
 version=0.1.0
-display_name=AIR_TV
+display_name=电视投屏
 desc=LAN Android TV live viewer and Home Assistant IR remote for fnOS
 platform=x86
 source=thirdparty

@@ -220,6 +220,44 @@ func TestOpenRejectsTraversal(t *testing.T) {
 	}
 }
 
+func TestOpenRejectsSymlinkEscape(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "screenshots")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatalf("mkdir screenshot dir: %v", err)
+	}
+
+	outsidePath := filepath.Join(base, "outside.png")
+	outsideData := samplePNG("outside")
+	if err := os.WriteFile(outsidePath, outsideData, 0o600); err != nil {
+		t.Fatalf("write outside PNG: %v", err)
+	}
+
+	name := "20261229-140509-123.png"
+	if err := os.Symlink(outsidePath, filepath.Join(dir, name)); err != nil {
+		t.Fatalf("create escaping symlink: %v", err)
+	}
+
+	svc := NewService(dir, nil, time.Now)
+	rc, err := svc.Open(name)
+	if rc != nil {
+		defer rc.Close()
+	}
+	if err == nil {
+		got, readErr := io.ReadAll(rc)
+		if readErr != nil {
+			t.Fatalf("read escaping symlink: %v", readErr)
+		}
+		if !bytes.Equal(got, outsideData) {
+			t.Fatalf("Open read unexpected content %q, want outside content %q", got, outsideData)
+		}
+		t.Fatalf("Open returned outside content %q; want rejection", got)
+	}
+	if rc != nil {
+		t.Fatal("Open returned a non-nil reader for an escaping symlink")
+	}
+}
+
 func TestListOnlyPNG(t *testing.T) {
 	dir := t.TempDir()
 	svc := NewService(dir, nil, time.Now)

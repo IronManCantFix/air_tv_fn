@@ -22,6 +22,7 @@ import (
 	"github.com/IronManCantFix/air_tv_fn/internal/api"
 	"github.com/IronManCantFix/air_tv_fn/internal/config"
 	"github.com/IronManCantFix/air_tv_fn/internal/pipeline"
+	"github.com/IronManCantFix/air_tv_fn/internal/update"
 )
 
 type fakeRuntimeBackend struct {
@@ -68,6 +69,7 @@ func (f *fakeRuntimeBackend) StartStream(
 	cfg config.Config,
 	_ []byte,
 	raw io.ReadCloser,
+	onReady func(),
 	onMetrics func(pipeline.StreamMetrics),
 	_ func(),
 ) error {
@@ -91,6 +93,9 @@ func (f *fakeRuntimeBackend) StartStream(
 	})
 	f.mu.Unlock()
 
+	if onReady != nil {
+		onReady()
+	}
 	if onMetrics != nil {
 		w, h := 1920, 1080
 		switch cfg.Capture.Resolution {
@@ -296,6 +301,142 @@ func TestRunContextCancel(t *testing.T) {
 	}
 	if _, err := os.Stat(paths.SocketPath()); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("expected socket %s to be removed on shutdown, stat err = %v", paths.SocketPath(), err)
+	}
+}
+
+func TestRunSerializesApplyUntilRestartPending(t *testing.T) {
+	paths := makeShortTestPaths(t)
+	cfg := config.Default()
+	cfg.Device.IP = "192.168.1.50"
+	if err := config.Save(paths.ConfigPath(), cfg); err != nil {
+		t.Fatalf("Save initial config: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(paths.BinaryPath()), 0o755); err != nil {
+		t.Fatalf("mkdir binary dir: %v", err)
+	}
+	original := []byte("original-binary")
+	if err := os.WriteFile(paths.BinaryPath(), original, 0o755); err != nil {
+		t.Fatalf("write current binary: %v", err)
+	}
+	if err := os.WriteFile(paths.BinaryPath()+".bak", []byte("sentinel-backup"), 0o755); err != nil {
+		t.Fatalf("write initial backup: %v", err)
+	}
+
+	fake := newFakeRuntimeBackend()
+	origNewBackend := newBackend
+	newBackend = func(_ Paths, _ *slog.Logger) (runtimeBackend, error) { return fake, nil }
+	t.Cleanup(func() { newBackend = origNewBackend })
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+	defer release()
+	var applyCalls atomic.Int32
+	origApply := applyUpdateBinary
+	applyUpdateBinary = func(_ context.Context, _ *update.Service) (update.SelfUpdateResult, error) {
+		call := applyCalls.Add(1)
+		if call == 1 {
+			close(firstStarted)
+			<-releaseFirst
+		}
+		current, err := os.ReadFile(paths.BinaryPath())
+		if err != nil {
+			return update.SelfUpdateResult{}, err
+		}
+		if err := os.WriteFile(paths.BinaryPath()+".bak", current, 0o755); err != nil {
+			return update.SelfUpdateResult{}, err
+		}
+		replacement := []byte("first-replacement")
+		if call > 1 {
+			replacement = []byte("unexpected-second-replacement")
+		}
+		if err := os.WriteFile(paths.BinaryPath(), replacement, 0o755); err != nil {
+			return update.SelfUpdateResult{}, err
+		}
+		return update.SelfUpdateResult{
+			Version:    "1.0.1",
+			ExePath:    filepath.Join(paths.AppDest, "missing", "airtv"),
+			Restarting: true,
+		}, nil
+	}
+	t.Cleanup(func() { applyUpdateBinary = origApply })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runErrCh := make(chan error, 1)
+	go func() { runErrCh <- Run(ctx, paths, RunOptions{Version: "1.0.0", BundleID: "BUNDLE_A"}) }()
+	client := newUnixHTTPClient(paths.SocketPath())
+	waitForStreaming(t, client)
+
+	type applyResponse struct {
+		status int
+		body   string
+		err    error
+	}
+	postApply := func() applyResponse {
+		req, _ := http.NewRequest(http.MethodPost, "http://airtv.local/api/v1/update/apply", nil)
+		resp, err := client.Do(req)
+		if err != nil {
+			return applyResponse{err: err}
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return applyResponse{status: resp.StatusCode, body: string(body)}
+	}
+	assertBusy := func(resp applyResponse) {
+		t.Helper()
+		if resp.err != nil {
+			t.Errorf("apply request: %v", resp.err)
+			return
+		}
+		if resp.status != http.StatusConflict || !strings.Contains(resp.body, `"code":"update_busy"`) {
+			t.Errorf("apply status/body = %d %s, want 409 update_busy", resp.status, resp.body)
+		}
+	}
+
+	firstDone := make(chan applyResponse, 1)
+	go func() { firstDone <- postApply() }()
+	select {
+	case <-firstStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first apply did not enter the update operation")
+	}
+	assertBusy(postApply())
+	if got := applyCalls.Load(); got != 1 {
+		t.Errorf("apply calls during first operation = %d, want 1", got)
+	}
+	if got, err := os.ReadFile(paths.BinaryPath()); err != nil || !bytes.Equal(got, original) {
+		t.Errorf("binary changed during blocked first apply: %q, %v", got, err)
+	}
+
+	release()
+	var firstResp applyResponse
+	select {
+	case firstResp = <-firstDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first apply did not return")
+	}
+	if firstResp.err != nil || firstResp.status != http.StatusOK {
+		t.Fatalf("first apply = %+v, want HTTP 200", firstResp)
+	}
+	assertBusy(postApply())
+	if got := applyCalls.Load(); got != 1 {
+		t.Errorf("apply calls after restart became pending = %d, want 1", got)
+	}
+	backup, err := os.ReadFile(paths.BinaryPath() + ".bak")
+	if err != nil {
+		t.Fatalf("read backup: %v", err)
+	}
+	if !bytes.Equal(backup, original) {
+		t.Errorf("backup = %q, want original binary %q", backup, original)
+	}
+
+	select {
+	case <-runErrCh:
+		// The fake result deliberately names a missing executable so Run cannot exec the test process.
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not shut down after the fake update")
 	}
 }
 

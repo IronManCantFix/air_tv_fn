@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,7 +32,7 @@ type fakeBackend struct {
 	connectFn  func(ctx context.Context, cfg config.Config) (adb.State, error)
 	screenOnFn func(ctx context.Context, cfg config.Config) (bool, error)
 	captureFn  func(ctx context.Context, cfg config.Config) (io.ReadCloser, []byte, error)
-	streamFn   func(ctx context.Context, cfg config.Config, firstChunk []byte, raw io.ReadCloser, onMetrics func(StreamMetrics), onResolutionChange func()) error
+	streamFn   func(ctx context.Context, cfg config.Config, firstChunk []byte, raw io.ReadCloser, onReady func(), onMetrics func(StreamMetrics), onResolutionChange func()) error
 	stopFn     func(ctx context.Context) error
 }
 
@@ -80,7 +81,7 @@ func (f *fakeBackend) StartCapture(ctx context.Context, cfg config.Config) (io.R
 	return io.NopCloser(bytes.NewReader(nil)), []byte{0x00, 0x00, 0x00, 0x01, 0x67}, nil
 }
 
-func (f *fakeBackend) StartStream(ctx context.Context, cfg config.Config, firstChunk []byte, raw io.ReadCloser, onMetrics func(StreamMetrics), onResolutionChange func()) error {
+func (f *fakeBackend) StartStream(ctx context.Context, cfg config.Config, firstChunk []byte, raw io.ReadCloser, onReady func(), onMetrics func(StreamMetrics), onResolutionChange func()) error {
 	f.mu.Lock()
 	f.calls = append(f.calls, "start_stream")
 	f.streamCalls++
@@ -89,7 +90,10 @@ func (f *fakeBackend) StartStream(ctx context.Context, cfg config.Config, firstC
 	f.mu.Unlock()
 
 	if fn != nil {
-		return fn(ctx, cfg, firstChunk, raw, onMetrics, onResolutionChange)
+		return fn(ctx, cfg, firstChunk, raw, onReady, onMetrics, onResolutionChange)
+	}
+	if onReady != nil {
+		onReady()
 	}
 	if onMetrics != nil {
 		onMetrics(StreamMetrics{ActualWidth: 1920, ActualHeight: 1080})
@@ -408,7 +412,8 @@ func TestEngineStable60sResetsAttempt(t *testing.T) {
 		}
 		return io.NopCloser(bytes.NewReader(nil)), []byte{0x00, 0x00, 0x00, 0x01, 0x67}, nil
 	}
-	b.streamFn = func(ctx context.Context, cfg config.Config, firstChunk []byte, raw io.ReadCloser, onMetrics func(StreamMetrics), onResolutionChange func()) error {
+	b.streamFn = func(ctx context.Context, cfg config.Config, firstChunk []byte, raw io.ReadCloser, onReady func(), onMetrics func(StreamMetrics), onResolutionChange func()) error {
+		onReady()
 		onMetrics(StreamMetrics{ActualWidth: 1920, ActualHeight: 1080, LastFrameAt: clk.Now()})
 		for {
 			select {
@@ -462,8 +467,9 @@ func TestEngineWatchdogDistinguishesScreenOff(t *testing.T) {
 		b.screenOnFn = func(ctx context.Context, cfg config.Config) (bool, error) {
 			return screenOn.Load(), nil
 		}
-		b.streamFn = func(ctx context.Context, cfg config.Config, firstChunk []byte, raw io.ReadCloser, onMetrics func(StreamMetrics), onResolutionChange func()) error {
+		b.streamFn = func(ctx context.Context, cfg config.Config, firstChunk []byte, raw io.ReadCloser, onReady func(), onMetrics func(StreamMetrics), onResolutionChange func()) error {
 			// Emit one frame at start, then go silent to trigger watchdog.
+			onReady()
 			onMetrics(StreamMetrics{ActualWidth: 1920, ActualHeight: 1080})
 			<-ctx.Done()
 			return ctx.Err()
@@ -508,7 +514,8 @@ func TestEngineWatchdogDistinguishesScreenOff(t *testing.T) {
 		b.screenOnFn = func(ctx context.Context, cfg config.Config) (bool, error) {
 			return true, nil
 		}
-		b.streamFn = func(ctx context.Context, cfg config.Config, firstChunk []byte, raw io.ReadCloser, onMetrics func(StreamMetrics), onResolutionChange func()) error {
+		b.streamFn = func(ctx context.Context, cfg config.Config, firstChunk []byte, raw io.ReadCloser, onReady func(), onMetrics func(StreamMetrics), onResolutionChange func()) error {
+			onReady()
 			onMetrics(StreamMetrics{ActualWidth: 1920, ActualHeight: 1080})
 			<-ctx.Done()
 			return ctx.Err()
@@ -665,7 +672,7 @@ func TestEngineSnapshotNeverClaimsStreamingWithoutBackend(t *testing.T) {
 			return nil, nil, ctx.Err()
 		}
 	}
-	b.streamFn = func(ctx context.Context, cfg config.Config, firstChunk []byte, raw io.ReadCloser, onMetrics func(StreamMetrics), onResolutionChange func()) error {
+	b.streamFn = func(ctx context.Context, cfg config.Config, firstChunk []byte, raw io.ReadCloser, onReady func(), onMetrics func(StreamMetrics), onResolutionChange func()) error {
 		// Fail immediately before streaming can ever be claimed.
 		return errors.New("ffmpeg immediate exit")
 	}
@@ -744,7 +751,8 @@ func TestEngineRestartCancelsBackoffAndResumesImmediately(t *testing.T) {
 func TestEngineResolutionChangeRestartsCleanly(t *testing.T) {
 	resChangeCh := make(chan func(), 1)
 	b := newHealthyBackend()
-	b.streamFn = func(ctx context.Context, cfg config.Config, firstChunk []byte, raw io.ReadCloser, onMetrics func(StreamMetrics), onResolutionChange func()) error {
+	b.streamFn = func(ctx context.Context, cfg config.Config, firstChunk []byte, raw io.ReadCloser, onReady func(), onMetrics func(StreamMetrics), onResolutionChange func()) error {
+		onReady()
 		onMetrics(StreamMetrics{ActualWidth: 1920, ActualHeight: 1080})
 		select {
 		case resChangeCh <- onResolutionChange:
@@ -952,5 +960,160 @@ func TestEngineConnectResumesAfterDisconnect(t *testing.T) {
 	}
 	if persisted != state.DesiredRunning {
 		t.Fatalf("persisted desired = %q, want running after Connect", persisted)
+	}
+}
+
+func TestEngineDoesNotClaimStreamingWithoutBackendReady(t *testing.T) {
+	streamStarted := make(chan struct{})
+	b := newHealthyBackend()
+	b.streamFn = func(ctx context.Context, cfg config.Config, firstChunk []byte, raw io.ReadCloser, onReady func(), onMetrics func(StreamMetrics), onResolutionChange func()) error {
+		// Bytes and metrics alone do not prove MediaMTX accepted the publisher.
+		onMetrics(StreamMetrics{ActualWidth: 1920, ActualHeight: 1080, LastFrameAt: time.Now()})
+		close(streamStarted)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	o := NewOrchestrator(b, newTestStore(t), testConfig("192.168.1.20"))
+	startOrchestrator(t, o)
+
+	select {
+	case <-streamStarted:
+	case <-time.After(time.Second):
+		t.Fatal("StartStream was not called")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if st := o.Snapshot(); st.Phase != PhaseStarting {
+		t.Fatalf("Phase = %q without backend ready, want %q", st.Phase, PhaseStarting)
+	}
+}
+
+func TestEngineApplyConfigRollsBackStreamPublishTimeout(t *testing.T) {
+	b := newHealthyBackend()
+	b.streamFn = func(ctx context.Context, cfg config.Config, firstChunk []byte, raw io.ReadCloser, onReady func(), onMetrics func(StreamMetrics), onResolutionChange func()) error {
+		if cfg.Capture.Resolution == "4K" {
+			onMetrics(StreamMetrics{ActualWidth: 1920, ActualHeight: 1080, LastFrameAt: time.Now()})
+			select {
+			case <-time.After(75 * time.Millisecond):
+				return errors.New("stream publish timeout")
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		onReady()
+		onMetrics(StreamMetrics{ActualWidth: 1920, ActualHeight: 1080, LastFrameAt: time.Now()})
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	initial := testConfig("192.168.1.20")
+	initial.Capture.Resolution = "1080P"
+	o := NewOrchestrator(b, newTestStore(t), initial, Options{
+		BackoffFunc: func(int) time.Duration { return time.Second },
+	})
+	ctx, _ := startOrchestrator(t, o)
+	waitForCondition(t, 2*time.Second, "initial streaming", func() bool {
+		return o.Snapshot().Phase == PhaseStreaming
+	})
+
+	bad := initial
+	bad.Capture.Resolution = "4K"
+	err := o.ApplyConfig(ctx, bad)
+	if err == nil || !strings.Contains(err.Error(), "stream publish timeout") {
+		t.Fatalf("ApplyConfig error = %v, want propagated stream publish timeout", err)
+	}
+	if got := o.CurrentConfig().Capture.Resolution; got != "1080P" {
+		t.Fatalf("resolution after failed publish = %q, want rolled-back 1080P", got)
+	}
+	waitForCondition(t, 2*time.Second, "rollback stream ready", func() bool {
+		return o.Snapshot().Phase == PhaseStreaming
+	})
+}
+
+func TestEngineMetricsThenDelayedReadyStartsStreaming(t *testing.T) {
+	ready := make(chan func(), 1)
+	b := newHealthyBackend()
+	b.streamFn = func(ctx context.Context, cfg config.Config, firstChunk []byte, raw io.ReadCloser, onReady func(), onMetrics func(StreamMetrics), onResolutionChange func()) error {
+		onMetrics(StreamMetrics{ActualWidth: 1920, ActualHeight: 1080, LastFrameAt: time.Now()})
+		ready <- onReady
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	o := NewOrchestrator(b, newTestStore(t), testConfig("192.168.1.20"))
+	startOrchestrator(t, o)
+
+	var markReady func()
+	select {
+	case markReady = <-ready:
+	case <-time.After(time.Second):
+		t.Fatal("StartStream was not called")
+	}
+	time.Sleep(30 * time.Millisecond)
+	if st := o.Snapshot(); st.Phase != PhaseStarting {
+		t.Fatalf("Phase before delayed ready = %q, want starting", st.Phase)
+	}
+	markReady()
+	waitForCondition(t, time.Second, "streaming after delayed ready", func() bool {
+		st := o.Snapshot()
+		return st.Phase == PhaseStreaming && st.ActualWidth == 1920 && st.ActualHeight == 1080
+	})
+}
+
+func TestEngineReadyWithoutMetricsStartsStreaming(t *testing.T) {
+	b := newHealthyBackend()
+	b.streamFn = func(ctx context.Context, cfg config.Config, firstChunk []byte, raw io.ReadCloser, onReady func(), onMetrics func(StreamMetrics), onResolutionChange func()) error {
+		onReady()
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	o := NewOrchestrator(b, newTestStore(t), testConfig("192.168.1.20"))
+	startOrchestrator(t, o)
+
+	waitForCondition(t, time.Second, "streaming without metrics", func() bool {
+		return o.Snapshot().Phase == PhaseStreaming
+	})
+	if st := o.Snapshot(); st.ActualWidth != 0 || st.ActualHeight != 0 {
+		t.Fatalf("ready-only stream invented dimensions: %+v", st)
+	}
+}
+
+func TestEngineReadyAfterCancelDoesNotEnterStreaming(t *testing.T) {
+	// Repeat the simultaneous ready/error/cancel selection to cover every scheduler
+	// interleaving; the explicit post-ready context check must make all of them safe.
+	previousProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(previousProcs)
+	for i := 0; i < 32; i++ {
+		b := newHealthyBackend()
+		streamStarted := make(chan struct{})
+		ctx, cancel := context.WithCancel(context.Background())
+		b.streamFn = func(ctx context.Context, cfg config.Config, firstChunk []byte, raw io.ReadCloser, onReady func(), onMetrics func(StreamMetrics), onResolutionChange func()) error {
+			onReady()
+			cancel()
+			close(streamStarted)
+			return ctx.Err()
+		}
+		o := NewOrchestrator(b, nil, testConfig("192.168.1.20"))
+		type attemptResult struct {
+			stream *activeStream
+			err    error
+		}
+		done := make(chan attemptResult, 1)
+		go func() {
+			stream, _, err := o.startAttempt(ctx, o.CurrentConfig(), true)
+			done <- attemptResult{stream: stream, err: err}
+		}()
+		select {
+		case <-streamStarted:
+		case <-time.After(time.Second):
+			cancel()
+			t.Fatal("StartStream was not called")
+		}
+		result := <-done
+		if result.stream != nil {
+			o.teardownActiveStream(result.stream)
+			t.Fatalf("iteration %d returned an active stream after cancellation", i)
+		}
+		if !errors.Is(result.err, context.Canceled) {
+			t.Fatalf("iteration %d error = %v, want context.Canceled", i, result.err)
+		}
 	}
 }

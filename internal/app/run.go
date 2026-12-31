@@ -54,6 +54,11 @@ var newBackend = func(p Paths, log *slog.Logger) (runtimeBackend, error) {
 	return NewBackend(p, log)
 }
 
+// applyUpdateBinary is a package seam for coordinating tests around the apply boundary.
+var applyUpdateBinary = func(ctx context.Context, svc *update.Service) (update.SelfUpdateResult, error) {
+	return svc.ApplyBinary(ctx)
+}
+
 // Run boots the full AIR_TV service: configuration, state persistence, structured
 // logging, backend orchestrator, screenshot service, hot-reloadable Home Assistant
 // remote controller, and the fnOS gateway Unix-socket HTTP server.
@@ -155,25 +160,31 @@ func Run(ctx context.Context, p Paths, opts RunOptions) error {
 	// pipeline is torn down, otherwise adb/ffmpeg/MediaMTX would survive the exec
 	// and keep the loopback ports the new image needs.
 	var (
-		execMu      sync.Mutex
-		execPending string
+		execMu        sync.Mutex
+		applyInFlight bool
+		execPending   string
 	)
 	applySelfUpdate := func(reqCtx context.Context) (update.SelfUpdateResult, error) {
 		execMu.Lock()
-		alreadyPending := execPending != ""
-		execMu.Unlock()
-		if alreadyPending {
+		if applyInFlight || execPending != "" {
+			execMu.Unlock()
 			return update.SelfUpdateResult{}, api.ErrUpdateInProgress
 		}
+		applyInFlight = true
+		execMu.Unlock()
 
-		res, applyErr := updaterSvc.ApplyBinary(reqCtx)
+		res, applyErr := applyUpdateBinary(reqCtx, updaterSvc)
 		if applyErr != nil {
+			execMu.Lock()
+			applyInFlight = false
+			execMu.Unlock()
 			return update.SelfUpdateResult{}, applyErr
 		}
 		log.Info("self update prepared", "version", res.Version, "path", res.ExePath)
 
 		execMu.Lock()
 		execPending = res.ExePath
+		applyInFlight = false
 		execMu.Unlock()
 
 		go func() {

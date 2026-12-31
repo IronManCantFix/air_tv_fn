@@ -188,7 +188,13 @@ func (s *Service) Open(name string) (io.ReadCloser, error) {
 		return nil, ErrInvalidName
 	}
 
-	f, err := os.Open(filepath.Join(s.dir, name))
+	root, err := os.OpenRoot(s.dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+
+	f, err := root.Open(name)
 	if err != nil {
 		return nil, err
 	}

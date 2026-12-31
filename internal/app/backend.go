@@ -44,29 +44,33 @@ const (
 	// minAudioSDKVersion is Android 11 (API 30), the minimum level supported by scrcpy audio capture.
 	minAudioSDKVersion = 30
 
-	remoteScrcpyJarPath       = "/data/local/tmp/airtv-scrcpy.jar"
-	defaultIFrameInterval     = 2
-	defaultRepeatFrameAfterUs = int64(100_000)
-	mediamtxReadyTimeout      = 5 * time.Second
-	streamPublishTimeout      = 30 * time.Second
-	streamPublishPoll         = 150 * time.Millisecond
-	mediamtxReadyPoll         = 25 * time.Millisecond
-	cleanupTimeout            = 3 * time.Second
-	maxLogLineBytes           = 2048
-	audioAttemptTimeout       = 8 * time.Second
+	remoteScrcpyJarPath        = "/data/local/tmp/airtv-scrcpy.jar"
+	defaultIFrameInterval      = 2
+	defaultRepeatFrameAfterUs  = int64(100_000)
+	mediamtxReadyTimeout       = 5 * time.Second
+	streamPublishTimeout       = 30 * time.Second
+	streamPublishPoll          = 150 * time.Millisecond
+	mediamtxReadyPoll          = 25 * time.Millisecond
+	cleanupTimeout             = 3 * time.Second
+	maxLogLineBytes            = 2048
+	audioAttemptTimeout        = 8 * time.Second
+	finalCaptureAttemptTimeout = 15 * time.Second
 )
 
 // RealBackend implements pipeline.Backend using the real ADB, scrcpy-server,
 // FFmpeg copy remuxer, and MediaMTX runtime components.
 type RealBackend struct {
-	paths            Paths
-	deps             config.DependencyPaths
-	adb              *adb.Manager
-	log              *slog.Logger
-	scrcpyVersion    string
-	webrtcICEUDPPort int
-	allocPort        func() (int, error)
-	dialAddr         func(port int) string
+	paths                      Paths
+	deps                       config.DependencyPaths
+	adb                        *adb.Manager
+	log                        *slog.Logger
+	scrcpyVersion              string
+	webrtcICEUDPPort           int
+	allocPort                  func() (int, error)
+	dialAddr                   func(port int) string
+	finalCaptureAttemptTimeout time.Duration
+	streamPublishTimeout       time.Duration
+	streamPublishPoll          time.Duration
 
 	mu            sync.RWMutex
 	serial        string
@@ -116,13 +120,16 @@ func newBackendWithRunner(p Paths, log *slog.Logger, runner adb.Runner, allocPor
 	}
 	deps := p.DependencyPaths()
 	return &RealBackend{
-		paths:            p,
-		deps:             deps,
-		adb:              adb.NewManager(DefaultADBServerPort, p.HomeDir, runner),
-		log:              log,
-		scrcpyVersion:    DefaultScrcpyVersion,
-		webrtcICEUDPPort: DefaultWebRTCICEUDPPort,
-		allocPort:        allocPort,
+		paths:                      p,
+		deps:                       deps,
+		adb:                        adb.NewManager(DefaultADBServerPort, p.HomeDir, runner),
+		log:                        log,
+		scrcpyVersion:              DefaultScrcpyVersion,
+		webrtcICEUDPPort:           DefaultWebRTCICEUDPPort,
+		allocPort:                  allocPort,
+		finalCaptureAttemptTimeout: finalCaptureAttemptTimeout,
+		streamPublishTimeout:       streamPublishTimeout,
+		streamPublishPoll:          streamPublishPoll,
 		dialAddr: func(port int) string {
 			return fmt.Sprintf("127.0.0.1:%d", port)
 		},
@@ -286,18 +293,19 @@ func (b *RealBackend) StartCapture(ctx context.Context, cfg config.Config) (io.R
 			return nil, nil, ctx.Err()
 		}
 
-		attemptCtx := ctx
-		var attemptCancel context.CancelFunc
+		attemptTimeout := b.finalCaptureAttemptTimeout
+		if attemptTimeout <= 0 {
+			attemptTimeout = finalCaptureAttemptTimeout
+		}
 		// Bound speculative audio/bitrate-mode attempts when a fallback remains so an
 		// unsupported TV ROM degrades promptly instead of stalling startup.
 		if idx < len(attempts)-1 && (spec.audio || spec.bitrateMode != config.BitrateModeDefault) {
-			attemptCtx, attemptCancel = context.WithTimeout(ctx, audioAttemptTimeout)
+			attemptTimeout = audioAttemptTimeout
 		}
+		attemptCtx, attemptCancel := context.WithTimeout(ctx, attemptTimeout)
 
 		raw, firstChunk, audioConn, err := b.startCaptureOnce(attemptCtx, serial, cfg, spec)
-		if attemptCancel != nil {
-			attemptCancel()
-		}
+		attemptCancel()
 		if err == nil {
 			if idx > 0 {
 				b.log.Info("capture started after compatibility fallback",
@@ -351,14 +359,14 @@ func (b *RealBackend) startCaptureOnce(
 	}
 
 	remoteSocket := "localabstract:scrcpy_" + scid
-	if err := b.adb.Forward(ctx, serial, localPort, remoteSocket); err != nil {
-		return nil, nil, nil, fmt.Errorf("setup adb forward: %w", err)
-	}
-
 	cleanupForward := func() {
 		rmCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 		defer cancel()
 		_ = b.adb.RemoveForward(rmCtx, serial, localPort)
+	}
+	if err := b.adb.Forward(ctx, serial, localPort, remoteSocket); err != nil {
+		cleanupForward()
+		return nil, nil, nil, fmt.Errorf("setup adb forward: %w", err)
 	}
 
 	shellCtx, shellCancel := context.WithCancel(context.Background())
@@ -434,6 +442,7 @@ func (b *RealBackend) StartStream(
 	cfg config.Config,
 	firstChunk []byte,
 	raw io.ReadCloser,
+	onReady func(),
 	onMetrics func(pipeline.StreamMetrics),
 	onResolutionChange func(),
 ) error {
@@ -540,6 +549,7 @@ func (b *RealBackend) StartStream(
 	}
 
 	streamCtx, streamCancel := context.WithCancel(ctx)
+	var publishDone chan struct{}
 	secrets := []string{readPass, pubPass, url.QueryEscape(readPass), url.QueryEscape(pubPass)}
 	mtxLogW := newLogLineWriter(b.log, "mediamtx", slog.LevelWarn, secrets)
 	ffLogW := newLogLineWriter(b.log, "ffmpeg", slog.LevelWarn, secrets)
@@ -560,6 +570,15 @@ func (b *RealBackend) StartStream(
 
 	defer func() {
 		streamCancel()
+		if publishDone != nil {
+			timer := time.NewTimer(cleanupTimeout)
+			select {
+			case <-publishDone:
+			case <-timer.C:
+				b.log.Warn("timed out waiting for stream publish probe to stop", "component", "stream")
+			}
+			timer.Stop()
+		}
 		b.stopStreamResources()
 		mtxLogW.Flush()
 		ffLogW.Flush()
@@ -644,7 +663,12 @@ func (b *RealBackend) StartStream(
 		}()
 	}
 
-	go b.waitStreamPublished(streamCtx, rtspPort, readUser, readPass)
+	publishErrCh := make(chan error, 1)
+	publishDone = make(chan struct{})
+	go func() {
+		defer close(publishDone)
+		publishErrCh <- b.waitStreamPublished(streamCtx, rtspPort, readUser, readPass)
+	}()
 
 	var (
 		curW  int
@@ -697,52 +721,70 @@ func (b *RealBackend) StartStream(
 	}()
 
 	var retErr error
-	select {
-	case err := <-proxyErrCh:
-		if ctx.Err() != nil {
-			retErr = ctx.Err()
-		} else if err != nil {
-			retErr = fmt.Errorf("capture proxy stopped: %w", err)
-		} else {
-			retErr = errors.New("capture stream ended")
-		}
-	case <-ffGroup.Done():
-		streamCancel()
-		_ = ffStdin.Close()
-		<-proxyErrCh
-		ffLogW.Flush()
-		if ctx.Err() != nil {
-			retErr = ctx.Err()
-		} else if err := ffGroup.Err(); err != nil {
-			if detail := ffLogW.LastLine(); detail != "" {
-				retErr = fmt.Errorf("ffmpeg exited: %w (%s)", err, detail)
-			} else {
-				retErr = fmt.Errorf("ffmpeg exited: %w", err)
+	for retErr == nil {
+		select {
+		case publishErr := <-publishErrCh:
+			if publishErr == nil && ctx.Err() == nil {
+				if onReady != nil {
+					onReady()
+				}
+				publishErrCh = nil
+				continue
 			}
-		} else {
-			retErr = errors.New("ffmpeg exited unexpectedly")
-		}
-	case <-mtxGroup.Done():
-		streamCancel()
-		_ = ffStdin.Close()
-		<-proxyErrCh
-		mtxLogW.Flush()
-		if ctx.Err() != nil {
-			retErr = ctx.Err()
-		} else if err := mtxGroup.Err(); err != nil {
-			if detail := mtxLogW.LastLine(); detail != "" {
-				retErr = fmt.Errorf("mediamtx exited: %w (%s)", err, detail)
+			streamCancel()
+			_ = ffStdin.Close()
+			<-proxyErrCh
+			if ctx.Err() != nil {
+				retErr = ctx.Err()
 			} else {
-				retErr = fmt.Errorf("mediamtx exited: %w", err)
+				retErr = fmt.Errorf("stream publish failed: %w", publishErr)
 			}
-		} else {
-			retErr = errors.New("mediamtx exited unexpectedly")
+		case err := <-proxyErrCh:
+			if ctx.Err() != nil {
+				retErr = ctx.Err()
+			} else if err != nil {
+				retErr = fmt.Errorf("capture proxy stopped: %w", err)
+			} else {
+				retErr = errors.New("capture stream ended")
+			}
+		case <-ffGroup.Done():
+			streamCancel()
+			_ = ffStdin.Close()
+			<-proxyErrCh
+			ffLogW.Flush()
+			if ctx.Err() != nil {
+				retErr = ctx.Err()
+			} else if err := ffGroup.Err(); err != nil {
+				if detail := ffLogW.LastLine(); detail != "" {
+					retErr = fmt.Errorf("ffmpeg exited: %w (%s)", err, detail)
+				} else {
+					retErr = fmt.Errorf("ffmpeg exited: %w", err)
+				}
+			} else {
+				retErr = errors.New("ffmpeg exited unexpectedly")
+			}
+		case <-mtxGroup.Done():
+			streamCancel()
+			_ = ffStdin.Close()
+			<-proxyErrCh
+			mtxLogW.Flush()
+			if ctx.Err() != nil {
+				retErr = ctx.Err()
+			} else if err := mtxGroup.Err(); err != nil {
+				if detail := mtxLogW.LastLine(); detail != "" {
+					retErr = fmt.Errorf("mediamtx exited: %w (%s)", err, detail)
+				} else {
+					retErr = fmt.Errorf("mediamtx exited: %w", err)
+				}
+			} else {
+				retErr = errors.New("mediamtx exited unexpectedly")
+			}
+		case <-ctx.Done():
+			streamCancel()
+			_ = ffStdin.Close()
+			<-proxyErrCh
+			retErr = ctx.Err()
 		}
-	case <-ctx.Done():
-		streamCancel()
-		_ = ffStdin.Close()
-		<-proxyErrCh
-		retErr = ctx.Err()
 	}
 
 	return retErr
@@ -870,6 +912,7 @@ func (b *RealBackend) stopStreamResources() {
 	b.mtxConfigPath = ""
 	b.whepProxy = nil
 	b.hlsProxy = nil
+	b.streamLive = false
 	b.mu.Unlock()
 
 	if ffStdin != nil {
@@ -899,28 +942,43 @@ func (b *RealBackend) stopStreamResources() {
 // waitStreamPublished polls MediaMTX until the stream path is live, then marks the
 // backend ready. It gives up after streamPublishTimeout or when the stream context
 // ends; a stale-ready flag would only hide a genuine failure from the watchdog.
-func (b *RealBackend) waitStreamPublished(ctx context.Context, rtspPort int, user, pass string) {
+func (b *RealBackend) waitStreamPublished(ctx context.Context, rtspPort int, user, pass string) error {
 	addr := fmt.Sprintf("127.0.0.1:%d", rtspPort)
-	deadline := time.Now().Add(streamPublishTimeout)
+	timeout := b.streamPublishTimeout
+	if timeout <= 0 {
+		timeout = streamPublishTimeout
+	}
+	poll := b.streamPublishPoll
+	if poll <= 0 {
+		poll = streamPublishPoll
+	}
+	deadline := time.Now().Add(timeout)
 
 	for {
 		if ctx.Err() != nil {
-			return
+			return ctx.Err()
 		}
 		if rtspPathLive(ctx, addr, MediaMTXStreamPath, user, pass) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			b.mu.Lock()
+			if err := ctx.Err(); err != nil {
+				b.mu.Unlock()
+				return err
+			}
 			b.streamLive = true
 			b.mu.Unlock()
-			return
+			return nil
 		}
 		if time.Now().After(deadline) {
-			b.log.Warn("stream path did not become live in time", "component", "stream", "timeout", streamPublishTimeout.String())
-			return
+			b.log.Warn("stream path did not become live in time", "component", "stream", "timeout", timeout.String())
+			return fmt.Errorf("stream path did not become live within %s: %w", timeout, context.DeadlineExceeded)
 		}
 		select {
 		case <-ctx.Done():
-			return
-		case <-time.After(streamPublishPoll):
+			return ctx.Err()
+		case <-time.After(poll):
 		}
 	}
 }
@@ -934,6 +992,10 @@ func rtspPathLive(ctx context.Context, addr, path, user, pass string) bool {
 		return false
 	}
 	defer conn.Close()
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+	defer stopCancel()
 
 	_ = conn.SetDeadline(time.Now().Add(800 * time.Millisecond))
 	auth := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))

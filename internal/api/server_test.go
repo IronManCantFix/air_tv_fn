@@ -1180,6 +1180,57 @@ func TestUpdateApplyEndpointRejectsUnknownFields(t *testing.T) {
 	assertErrorJSON(t, rec, http.StatusBadRequest, "invalid_json")
 }
 
+func TestUpdateApplyEndpointMapsApplyGuardsToChineseConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		err         error
+		wantCode    string
+		wantMessage string
+	}{
+		{
+			name:        "apply already running",
+			err:         update.ErrApplyInProgress,
+			wantCode:    "update_busy",
+			wantMessage: "更新正在进行中，请稍候",
+		},
+		{
+			name:        "no newer release",
+			err:         update.ErrNoUpdate,
+			wantCode:    "update_no_update",
+			wantMessage: "当前已是最新版本，无需更新",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exePath := filepath.Join(t.TempDir(), "airtv")
+			if err := os.WriteFile(exePath, []byte("current binary"), 0o755); err != nil {
+				t.Fatalf("write current binary: %v", err)
+			}
+			updater := update.NewService(update.Options{
+				CurrentVersion: "0.1.11",
+				CacheDir:       t.TempDir(),
+				ExecutablePath: exePath,
+			})
+			h := New(Deps{
+				Updater: updater,
+				ApplySelfUpdate: func(context.Context) (update.SelfUpdateResult, error) {
+					return update.SelfUpdateResult{}, tc.err
+				},
+			})
+
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/update/apply", nil))
+			assertErrorJSON(t, rec, http.StatusConflict, tc.wantCode)
+			var body apiErrorEnvelope
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("decode error body: %v", err)
+			}
+			if body.Error.Message != tc.wantMessage {
+				t.Fatalf("error.message = %q, want %q", body.Error.Message, tc.wantMessage)
+			}
+		})
+	}
+}
+
 func TestOriginAllowsSecFetchSiteSameOriginDespiteRewrittenHost(t *testing.T) {
 	var calls int
 	h := New(Deps{

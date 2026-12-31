@@ -2,6 +2,7 @@
 set -euo pipefail
 
 PID_FILE="${TRIM_PKGVAR:-}/airtv.pid"
+PID_START_FILE="${TRIM_PKGVAR:-}/airtv.pid.start"
 SOCK_PATH="${TRIM_APPDEST:-}/airtv.sock"
 BIN_PATH="${TRIM_APPDEST:-}/bin/airtv"
 STARTUP_LOG="${TRIM_PKGVAR:-}/logs/airtv-startup.log"
@@ -26,10 +27,69 @@ read_pid() {
   printf '%s\n' "$pid"
 }
 
+process_start_marker() {
+  local pid="$1"
+  local stat rest marker
+  if [ -r "/proc/$pid/stat" ]; then
+    stat="$(<"/proc/$pid/stat")" || return 1
+    rest="${stat##*) }"
+    local -a fields
+    read -r -a fields <<<"$rest"
+    if [ "${#fields[@]}" -lt 20 ]; then
+      return 1
+    fi
+    printf 'proc:%s\n' "${fields[19]}"
+    return 0
+  fi
+
+  marker="$(LC_ALL=C ps -p "$pid" -o lstart= 2>/dev/null)" || return 1
+  local -a parts
+  read -r -a parts <<<"$marker"
+  if [ "${#parts[@]}" -eq 0 ]; then
+    return 1
+  fi
+  printf 'ps:%s\n' "${parts[*]}"
+}
+
+executable_matches() {
+  local pid="$1"
+  local actual
+  if [ -z "${TRIM_APPDEST:-}" ]; then
+    return 1
+  fi
+  if [ -L "/proc/$pid/exe" ]; then
+    actual="$(readlink "/proc/$pid/exe" 2>/dev/null)" || return 1
+  else
+    actual="$(LC_ALL=C ps -p "$pid" -o comm= 2>/dev/null)" || return 1
+    read -r actual <<<"$actual"
+  fi
+  [ "$actual" = "$BIN_PATH" ] || [ "$actual" = "$BIN_PATH (deleted)" ]
+}
+
+pid_is_airtv() {
+  local pid="$1"
+  kill -0 "$pid" 2>/dev/null || return 1
+
+  if [ -n "${TRIM_PKGVAR:-}" ] && [ -f "$PID_START_FILE" ]; then
+    local expected actual
+    expected="$(<"$PID_START_FILE")" || return 1
+    if [ -z "$expected" ]; then
+      return 1
+    fi
+    actual="$(process_start_marker "$pid")" || return 1
+    [ "$actual" = "$expected" ]
+    return
+  fi
+
+  # A legacy numeric pidfile has no start marker, so only an exact executable
+  # identity match is safe enough to authorize a signal.
+  executable_matches "$pid"
+}
+
 is_running() {
   local pid
   pid="$(read_pid)" || return 1
-  kill -0 "$pid" 2>/dev/null
+  pid_is_airtv "$pid"
 }
 
 require_start_env() {
@@ -52,7 +112,7 @@ start_service() {
   mkdir -p "$TRIM_PKGETC" "$TRIM_PKGVAR" "$TRIM_PKGVAR/logs" "$TRIM_PKGTMP" "$TRIM_PKGHOME/.android"
   chmod 700 "$TRIM_PKGHOME/.android"
 
-  rm -f "$PID_FILE" "$SOCK_PATH"
+  rm -f "$PID_FILE" "$PID_START_FILE" "$SOCK_PATH"
 
   if [ ! -x "$BIN_PATH" ]; then
     log_temp "AIR_TV failed to start: binary missing or not executable ($BIN_PATH)"
@@ -63,12 +123,27 @@ start_service() {
 
   nohup "$BIN_PATH" >>"$STARTUP_LOG" 2>&1 </dev/null &
   local pid=$!
-  printf '%s\n' "$pid" >"$PID_FILE"
+  local marker
+  if ! marker="$(process_start_marker "$pid")"; then
+    rm -f "$PID_FILE" "$PID_START_FILE" "$SOCK_PATH"
+    log_temp "AIR_TV failed to start: could not determine process start marker; process left unsignaled"
+    return 1
+  fi
+  if ! printf '%s\n' "$marker" >"$PID_START_FILE" ||
+    ! printf '%s\n' "$pid" >"$PID_FILE"; then
+    local current_marker
+    if current_marker="$(process_start_marker "$pid")" && [ "$current_marker" = "$marker" ]; then
+      kill -TERM "$pid" 2>/dev/null || true
+    fi
+    rm -f "$PID_FILE" "$PID_START_FILE" "$SOCK_PATH"
+    log_temp "AIR_TV failed to start: could not record process identity; check $STARTUP_LOG"
+    return 1
+  fi
 
   local i
   for i in $(seq 1 50); do
-    if ! kill -0 "$pid" 2>/dev/null; then
-      rm -f "$PID_FILE" "$SOCK_PATH"
+    if ! pid_is_airtv "$pid"; then
+      rm -f "$PID_FILE" "$PID_START_FILE" "$SOCK_PATH"
       log_temp "AIR_TV exited unexpectedly during startup; check $STARTUP_LOG"
       return 1
     fi
@@ -79,48 +154,48 @@ start_service() {
   done
 
   # Process stayed alive without creating the gateway socket; stop cleanly before reporting failure.
-  kill -TERM "$pid" 2>/dev/null || true
+  if pid_is_airtv "$pid"; then
+    kill -TERM "$pid" 2>/dev/null || true
+  fi
   for i in $(seq 1 30); do
-    if ! kill -0 "$pid" 2>/dev/null; then
+    if ! pid_is_airtv "$pid"; then
       break
     fi
     sleep 0.1
   done
-  if kill -0 "$pid" 2>/dev/null; then
+  if pid_is_airtv "$pid"; then
     kill -KILL "$pid" 2>/dev/null || true
   fi
-  rm -f "$PID_FILE" "$SOCK_PATH"
+  rm -f "$PID_FILE" "$PID_START_FILE" "$SOCK_PATH"
   log_temp "AIR_TV did not become ready on airtv.sock within 5s; check $STARTUP_LOG"
   return 1
 }
 
 stop_service() {
   local pid=""
-  if pid="$(read_pid)"; then
-    if kill -0 "$pid" 2>/dev/null; then
-      kill -TERM "$pid" 2>/dev/null || true
-      # Wait up to 10s so Go can gracefully reap child process groups (adb, scrcpy, ffmpeg, mediamtx).
-      local i
-      for i in $(seq 1 100); do
-        if ! kill -0 "$pid" 2>/dev/null; then
+  if pid="$(read_pid)" && pid_is_airtv "$pid"; then
+    kill -TERM "$pid" 2>/dev/null || true
+    # Wait up to 10s so Go can gracefully reap child process groups (adb, scrcpy, ffmpeg, mediamtx).
+    local i
+    for i in $(seq 1 100); do
+      if ! pid_is_airtv "$pid"; then
+        break
+      fi
+      sleep 0.1
+    done
+    if pid_is_airtv "$pid"; then
+      kill -KILL "$pid" 2>/dev/null || true
+      for i in $(seq 1 20); do
+        if ! pid_is_airtv "$pid"; then
           break
         fi
         sleep 0.1
       done
-      if kill -0 "$pid" 2>/dev/null; then
-        kill -KILL "$pid" 2>/dev/null || true
-        for i in $(seq 1 20); do
-          if ! kill -0 "$pid" 2>/dev/null; then
-            break
-          fi
-          sleep 0.1
-        done
-      fi
     fi
   fi
 
   if [ -n "${TRIM_PKGVAR:-}" ]; then
-    rm -f "$PID_FILE"
+    rm -f "$PID_FILE" "$PID_START_FILE"
   fi
   if [ -n "${TRIM_APPDEST:-}" ]; then
     rm -f "$SOCK_PATH"

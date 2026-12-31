@@ -15,9 +15,17 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
 
 func makeTarGz(t *testing.T, name string, content []byte) []byte {
 	t.Helper()
@@ -146,6 +154,28 @@ func TestParseBundleFromVersionOutput(t *testing.T) {
 	}
 }
 
+func TestParseVersionFromVersionOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		output string
+		want   string
+	}{
+		{name: "normal", output: "airtv 0.1.12 (abc) bundle=deadbeef", want: "0.1.12"},
+		{name: "v prefix", output: "airtv v0.1.12 (abc) bundle=deadbeef", want: "0.1.12"},
+		{name: "whitespace", output: "  \n\tairtv\tv0.1.12 \t(abc) bundle=deadbeef\n", want: "0.1.12"},
+		{name: "trailing content", output: "airtv 0.1.12 (abc) bundle=deadbeef\npost-install diagnostics", want: "0.1.12"},
+		{name: "dev rejected", output: "airtv dev (abc) bundle=deadbeef", want: ""},
+		{name: "unknown rejected", output: "airtv unknown (abc) bundle=deadbeef", want: ""},
+		{name: "blank rejected", output: " \t\n", want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseVersionFromVersionOutput(tc.output); got != tc.want {
+				t.Fatalf("parseVersionFromVersionOutput(%q) = %q, want %q", tc.output, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestSelfUpdateCapabilityUnwritableDir(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix permission semantics required")
@@ -166,24 +196,31 @@ func TestSelfUpdateCapabilityUnwritableDir(t *testing.T) {
 
 // newSelfUpdateServer serves a release carrying the binary-only package.
 func newSelfUpdateServer(t *testing.T, tarball []byte) (*httptest.Server, string, string) {
+	return newSelfUpdateServerAtVersion(t, "0.1.12", tarball, nil)
+}
+
+func newSelfUpdateServerAtVersion(t *testing.T, version string, tarball []byte, downloads *atomic.Int32) (*httptest.Server, string, string) {
 	t.Helper()
 	sum := sha256.Sum256(tarball)
 	sums := hex.EncodeToString(sum[:]) + "  " + SelfUpdateAssetName + "\n"
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if downloads != nil && strings.HasPrefix(r.URL.Path, "/dl/") {
+			downloads.Add(1)
+		}
 		switch r.URL.Path {
 		case "/repos/IronManCantFix/air_tv_fn/releases":
 			releases := []ghRelease{{
-				TagName:    "v0.1.12",
-				Name:       "AIR_TV v0.1.12",
-				HTMLURL:    srv.URL + "/releases/tag/v0.1.12",
+				TagName:    "v" + version,
+				Name:       "AIR_TV v" + version,
+				HTMLURL:    srv.URL + "/releases/tag/v" + version,
 				Prerelease: false,
 				Assets: []ghAsset{
 					{
-						Name:               "airtv-0.1.12-x86_64-unsigned.fpk",
+						Name:               "airtv-" + version + "-x86_64-unsigned.fpk",
 						Size:               100,
 						Digest:             "sha256:" + strings.Repeat("c", 64),
-						BrowserDownloadURL: srv.URL + "/dl/airtv-0.1.12-x86_64-unsigned.fpk",
+						BrowserDownloadURL: srv.URL + "/dl/airtv-" + version + "-x86_64-unsigned.fpk",
 					},
 					{
 						Name:               SelfUpdateAssetName,
@@ -383,6 +420,214 @@ func TestApplyBinaryWithoutSelfUpdateAsset(t *testing.T) {
 	svc := newTestService(t, srv.URL, exePath, "BUNDLE_A")
 	if _, err := svc.ApplyBinary(context.Background()); !errors.Is(err, ErrNoSelfUpdateAsset) {
 		t.Fatalf("err = %v, want ErrNoSelfUpdateAsset", err)
+	}
+}
+
+func TestApplyBinaryRejectsConcurrentApply(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script smoke test requires unix")
+	}
+	dir := t.TempDir()
+	exePath := writeFakeCurrentBinary(t, dir)
+	original, err := os.ReadFile(exePath)
+	if err != nil {
+		t.Fatalf("read original binary: %v", err)
+	}
+	newScript := fakeBinaryScript("0.1.12", "BUNDLE_A")
+	tarball := makeTarGz(t, "airtv", newScript)
+	_, apiBase, _ := newSelfUpdateServer(t, tarball)
+	svc := newTestService(t, apiBase, exePath, "BUNDLE_A")
+
+	tarStarted := make(chan struct{})
+	releaseTar := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseTar) }) }
+	defer release()
+
+	var tarCalls atomic.Int32
+	svc.downloadClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/dl/"+SelfUpdateAssetName {
+			return http.DefaultTransport.RoundTrip(req)
+		}
+		if tarCalls.Add(1) != 1 {
+			return nil, errors.New("unexpected concurrent package download")
+		}
+		close(tarStarted)
+		select {
+		case <-releaseTar:
+			return http.DefaultTransport.RoundTrip(req)
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		}
+	})
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, applyErr := svc.ApplyBinary(context.Background())
+		firstDone <- applyErr
+	}()
+	select {
+	case <-tarStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first apply did not reach the package download")
+	}
+
+	secondDone := make(chan error, 1)
+	go func() {
+		_, applyErr := svc.ApplyBinary(context.Background())
+		secondDone <- applyErr
+	}()
+	secondReturned := false
+	select {
+	case secondErr := <-secondDone:
+		secondReturned = true
+		if !errors.Is(secondErr, ErrApplyInProgress) {
+			t.Errorf("second apply err = %v, want ErrApplyInProgress", secondErr)
+		}
+	case <-time.After(time.Second):
+		t.Error("second apply did not fail immediately while the first was downloading")
+	}
+	if got := tarCalls.Load(); got != 1 {
+		t.Errorf("package download calls = %d, want only the first apply", got)
+	}
+	now, readErr := os.ReadFile(exePath)
+	if readErr != nil {
+		t.Fatalf("read binary after second apply: %v", readErr)
+	}
+	if !bytes.Equal(now, original) {
+		t.Fatal("second apply changed the binary while the first was still running")
+	}
+
+	release()
+	if !secondReturned {
+		<-secondDone
+	}
+	select {
+	case firstErr := <-firstDone:
+		if firstErr != nil {
+			t.Fatalf("first apply: %v", firstErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first apply did not finish after the download was released")
+	}
+	now, err = os.ReadFile(exePath)
+	if err != nil {
+		t.Fatalf("read binary after first apply: %v", err)
+	}
+	if !bytes.Equal(now, newScript) {
+		t.Fatal("first apply did not install the verified new binary")
+	}
+}
+
+func TestApplyBinaryRejectsSameOrOlderReleaseBeforeDownload(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		currentVersion string
+		releaseVersion string
+	}{
+		{name: "same version", currentVersion: "0.1.12", releaseVersion: "0.1.12"},
+		{name: "downgrade", currentVersion: "0.1.13", releaseVersion: "0.1.12"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			exePath := writeFakeCurrentBinary(t, dir)
+			original, err := os.ReadFile(exePath)
+			if err != nil {
+				t.Fatalf("read original binary: %v", err)
+			}
+
+			var downloads atomic.Int32
+			tarball := makeTarGz(t, "airtv", fakeBinaryScript(tc.releaseVersion, "BUNDLE_A"))
+			_, apiBase, _ := newSelfUpdateServerAtVersion(t, tc.releaseVersion, tarball, &downloads)
+			svc := newTestService(t, apiBase, exePath, "BUNDLE_A")
+			svc.currentVersion = tc.currentVersion
+			if svc.latest != nil {
+				t.Fatal("test must start without a cached release")
+			}
+			_, err = svc.ApplyBinary(context.Background())
+			if !errors.Is(err, ErrNoUpdate) {
+				t.Errorf("ApplyBinary err = %v, want ErrNoUpdate", err)
+			}
+			latest := svc.Snapshot().Latest
+			if latest == nil || latest.CurrentVersion != tc.currentVersion || latest.LatestVersion != tc.releaseVersion || latest.HasUpdate {
+				t.Errorf("checked release = %+v, want current=%s latest=%s HasUpdate=false", latest, tc.currentVersion, tc.releaseVersion)
+			}
+			if got := downloads.Load(); got != 0 {
+				t.Errorf("/dl/ requests = %d, want rejection before download", got)
+			}
+			now, readErr := os.ReadFile(exePath)
+			if readErr != nil {
+				t.Fatalf("read binary: %v", readErr)
+			}
+			if !bytes.Equal(now, original) {
+				t.Fatal("same-version or downgrade apply changed the original binary")
+			}
+		})
+	}
+}
+
+func TestApplyBinaryRejectsMissingBundle(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script smoke test requires unix")
+	}
+	for _, tc := range []struct {
+		name          string
+		currentBundle string
+		newBundle     string
+	}{
+		{name: "current binary", currentBundle: "", newBundle: "BUNDLE_A"},
+		{name: "new binary", currentBundle: "BUNDLE_A", newBundle: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			exePath := writeFakeCurrentBinary(t, dir)
+			original, err := os.ReadFile(exePath)
+			if err != nil {
+				t.Fatalf("read original binary: %v", err)
+			}
+			tarball := makeTarGz(t, "airtv", fakeBinaryScript("0.1.12", tc.newBundle))
+			_, apiBase, _ := newSelfUpdateServer(t, tarball)
+			svc := newTestService(t, apiBase, exePath, tc.currentBundle)
+
+			_, err = svc.ApplyBinary(context.Background())
+			if !errors.Is(err, ErrBundleMismatch) {
+				t.Errorf("ApplyBinary err = %v, want ErrBundleMismatch", err)
+			}
+			now, readErr := os.ReadFile(exePath)
+			if readErr != nil {
+				t.Fatalf("read binary: %v", readErr)
+			}
+			if !bytes.Equal(now, original) {
+				t.Fatal("apply with a missing bundle changed the original binary")
+			}
+		})
+	}
+}
+
+func TestApplyBinaryRejectsVersionOutputMismatch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script smoke test requires unix")
+	}
+	dir := t.TempDir()
+	exePath := writeFakeCurrentBinary(t, dir)
+	original, err := os.ReadFile(exePath)
+	if err != nil {
+		t.Fatalf("read original binary: %v", err)
+	}
+	tarball := makeTarGz(t, "airtv", fakeBinaryScript("0.1.13", "BUNDLE_A"))
+	_, apiBase, _ := newSelfUpdateServer(t, tarball)
+	svc := newTestService(t, apiBase, exePath, "BUNDLE_A")
+
+	_, err = svc.ApplyBinary(context.Background())
+	if !errors.Is(err, ErrSmokeTestFailed) {
+		t.Errorf("ApplyBinary err = %v, want ErrSmokeTestFailed", err)
+	}
+	now, readErr := os.ReadFile(exePath)
+	if readErr != nil {
+		t.Fatalf("read binary: %v", readErr)
+	}
+	if !bytes.Equal(now, original) {
+		t.Fatal("version mismatch changed the original binary")
 	}
 }
 

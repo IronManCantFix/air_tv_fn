@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Post-uninstall hook: remove transient PID/socket files only; preserve user configs and screenshots.
 if [ -n "${TRIM_PKGVAR:-}" ]; then
-  rm -f "$TRIM_PKGVAR/airtv.pid"
+  rm -f "$TRIM_PKGVAR/airtv.pid" "$TRIM_PKGVAR/airtv.pid.start"
 fi
 if [ -n "${TRIM_APPDEST:-}" ]; then
   rm -f "$TRIM_APPDEST/airtv.sock"

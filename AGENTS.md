@@ -12,7 +12,7 @@
 
 | 项 | 值 |
 |---|---|
-| 产品显示名 | `AIR_TV` |
+| 产品显示名 | `电视投屏`（技术/项目代号仍可用 `AIR_TV`） |
 | 仓库名 | `air_tv_fn` |
 | fnOS appname | `airtv`（首次发布后不可改） |
 | Go module | `github.com/IronManCantFix/air_tv_fn` |
@@ -150,7 +150,7 @@ packaging/fnos/airtv/
 
 约定：
 
-- `appname=airtv`，`display_name=AIR_TV`，`source=thirdparty`，`desktop_uidir=ui`，`desktop_applaunchname=airtv.main`。
+- `appname=airtv`，`display_name=电视投屏`，`source=thirdparty`，`desktop_uidir=ui`，`desktop_applaunchname=airtv.main`。
 - 以 root 运行（`config/privilege` 使用 `run-as=root`），这是**唯一为「一键原地热更新」放宽的权限**，取舍与防护见 `docs/adr/0002-self-update-as-root.md`；除此之外不申请 USB、视频设备等任何不必要权限，也不新增监听端口。
 - 需要用户看到和管理的截图使用 `config/resource` 的 `data-share` 声明 `airtv/screenshots`；除此之外不声明无关资源。
 - 通过 fnOS 统一网关接入桌面：`app/ui/config` 中使用 `type=iframe`，`gatewayPrefix=/app/airtv`，`gatewaySocket=airtv.sock`，`url=/app/airtv/`（末尾带 `/` 确保相对路径静态资源与 API 落在 `/app/airtv/` 下，后端对无斜杠 `/app/airtv` 自动 302 跳转）。生产服务监听该 Unix Socket，不开放固定 TCP 端口，因此 manifest 不声明 `service_port`，设置 `checkport=false`。网关的入口配置和 Socket 名称必须保持版本间稳定。

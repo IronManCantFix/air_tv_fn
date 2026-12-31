@@ -66,7 +66,7 @@ jobs:
         run: go test -race ./...
 
       - name: Run frontend pure-logic tests
-        run: node --test web/state.test.mjs
+        run: node --test web/*.test.mjs
 
       - name: Run Phase 0 preflight script tests
         run: bash scripts/phase0-preflight_test.sh

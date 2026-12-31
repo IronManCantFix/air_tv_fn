@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -32,6 +33,10 @@ const (
 )
 
 var (
+	// ErrApplyInProgress means another binary apply already owns the update latch.
+	ErrApplyInProgress = errors.New("binary apply already in progress")
+	// ErrNoUpdate means the selected release is not newer than the running version.
+	ErrNoUpdate = errors.New("no newer binary update available")
 	// ErrSelfUpdateUnavailable means the process cannot replace its own executable.
 	ErrSelfUpdateUnavailable = errors.New("self update is not available in this installation")
 	// ErrNoSelfUpdateAsset means the release ships no binary tarball.
@@ -43,7 +48,12 @@ var (
 	ErrSmokeTestFailed = errors.New("downloaded binary failed its smoke test")
 )
 
-var versionBundleRe = regexp.MustCompile(`\bbundle=([0-9a-zA-Z._-]+)`)
+var (
+	versionBundleRe = regexp.MustCompile(`\bbundle=([0-9a-zA-Z._-]+)`)
+	versionNumberRe = regexp.MustCompile(`(?m)^[ \t]*airtv[ \t]+v?([0-9]+\.[0-9]+\.[0-9]+)(?:[ \t]|$)`)
+	// A process has one running executable, so all Service instances share the apply latch.
+	binaryApplyMu sync.Mutex
+)
 
 // SelfUpdateStatus tells the UI whether a one-click binary update is possible here.
 type SelfUpdateStatus struct {
@@ -155,9 +165,23 @@ func parseBundleFromVersionOutput(output string) string {
 	return m[1]
 }
 
+// parseVersionFromVersionOutput extracts the semantic version from "--version" output.
+func parseVersionFromVersionOutput(output string) string {
+	m := versionNumberRe.FindStringSubmatch(output)
+	if len(m) < 2 {
+		return ""
+	}
+	return m[1]
+}
+
 // ApplyBinary downloads, verifies and atomically swaps the Go binary in place.
 // The caller owns the restart: the new executable is already on disk when this returns.
 func (s *Service) ApplyBinary(ctx context.Context) (SelfUpdateResult, error) {
+	if !binaryApplyMu.TryLock() {
+		return SelfUpdateResult{}, ErrApplyInProgress
+	}
+	defer binaryApplyMu.Unlock()
+
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -183,6 +207,9 @@ func (s *Service) ApplyBinary(ctx context.Context) (SelfUpdateResult, error) {
 		info = *latest
 	}
 
+	if !info.HasUpdate {
+		return SelfUpdateResult{}, ErrNoUpdate
+	}
 	if !info.SelfUpdate || info.selfTarURL == "" || info.selfSumsURL == "" {
 		return SelfUpdateResult{}, ErrNoSelfUpdateAsset
 	}
@@ -238,10 +265,15 @@ func (s *Service) ApplyBinary(ctx context.Context) (SelfUpdateResult, error) {
 	if err != nil {
 		return SelfUpdateResult{}, fmt.Errorf("%w: %v (%s)", ErrSmokeTestFailed, err, versionOut)
 	}
-	newBundle := parseBundleFromVersionOutput(versionOut)
-	if s.bundleID != "" && newBundle != "" && newBundle != s.bundleID {
+	newVersion := parseVersionFromVersionOutput(versionOut)
+	if newVersion == "" || newVersion != info.LatestVersion {
 		return SelfUpdateResult{}, fmt.Errorf(
-			"%w: 当前 %s，新版 %s", ErrBundleMismatch, s.bundleID, newBundle)
+			"%w: 程序版本输出 %q 与发布版本 %q 不一致", ErrSmokeTestFailed, newVersion, info.LatestVersion)
+	}
+	newBundle := parseBundleFromVersionOutput(versionOut)
+	if s.bundleID == "" || newBundle == "" || newBundle != s.bundleID {
+		return SelfUpdateResult{}, fmt.Errorf(
+			"%w: 当前 %q，新版 %q", ErrBundleMismatch, s.bundleID, newBundle)
 	}
 
 	// 4. Keep the previous binary for a manual rollback, then swap atomically.
@@ -261,7 +293,7 @@ func (s *Service) ApplyBinary(ctx context.Context) (SelfUpdateResult, error) {
 		Version:     info.LatestVersion,
 		ExePath:     s.exePath,
 		Restarting:  true,
-		CompanionOK: newBundle == "" || s.bundleID == "" || newBundle == s.bundleID,
+		CompanionOK: true,
 	}, nil
 }
 

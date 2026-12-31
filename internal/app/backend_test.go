@@ -4,11 +4,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,11 +44,12 @@ func portOf(t *testing.T, addr string) int {
 // fakeRTSP is a minimal RTSP responder: it records the DESCRIBE request and answers
 // with a configurable status line, standing in for MediaMTX's stream path state.
 type fakeRTSP struct {
-	ln       net.Listener
-	mu       sync.Mutex
-	statuses []string
-	requests []string
-	seen     int
+	ln             net.Listener
+	mu             sync.Mutex
+	statuses       []string
+	requests       []string
+	seen           int
+	beforeResponse func()
 }
 
 func newFakeRTSP(t *testing.T, statuses ...string) *fakeRTSP {
@@ -97,6 +101,9 @@ func (f *fakeRTSP) serve() {
 			f.seen++
 			f.mu.Unlock()
 
+			if f.beforeResponse != nil {
+				f.beforeResponse()
+			}
 			fmt.Fprintf(c, "RTSP/1.0 %s\r\nCSeq: 1\r\nServer: fake\r\n\r\n", status)
 		}(conn)
 	}
@@ -200,7 +207,9 @@ func TestWaitStreamPublishedMarksLiveWhenPublisherAppears(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	backend.waitStreamPublished(ctx, portOf(t, rtsp.addr()), "reader", "secret")
+	if err := backend.waitStreamPublished(ctx, portOf(t, rtsp.addr()), "reader", "secret"); err != nil {
+		t.Fatalf("waitStreamPublished: %v", err)
+	}
 
 	if !backend.StreamReady() {
 		t.Fatal("expected StreamReady once the path answered 200")
@@ -213,22 +222,97 @@ func TestWaitStreamPublishedStopsOnContextCancel(t *testing.T) {
 	backend := &RealBackend{log: discardLogger()}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
+	done := make(chan error, 1)
 	go func() {
-		backend.waitStreamPublished(ctx, portOf(t, rtsp.addr()), "reader", "secret")
-		close(done)
+		done <- backend.waitStreamPublished(ctx, portOf(t, rtsp.addr()), "reader", "secret")
 	}()
 
 	time.Sleep(200 * time.Millisecond)
 	cancel()
 
 	select {
-	case <-done:
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("waitStreamPublished error = %v, want context.Canceled", err)
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("waitStreamPublished did not return after context cancellation")
 	}
 	if backend.StreamReady() {
 		t.Fatal("cancelled probe must leave the backend not ready")
+	}
+}
+
+func TestRTSPPathLiveCancelInterruptsInFlightRead(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	requestReceived := make(chan struct{})
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		for {
+			line, readErr := reader.ReadString('\n')
+			if readErr != nil {
+				return
+			}
+			if strings.TrimSpace(line) == "" {
+				break
+			}
+		}
+		close(requestReceived)
+		// Keep the response pending until the client closes the connection.
+		_, _ = reader.ReadByte()
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan bool, 1)
+	go func() {
+		done <- rtspPathLive(ctx, ln.Addr().String(), MediaMTXStreamPath, "reader", "secret")
+	}()
+	select {
+	case <-requestReceived:
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("RTSP request was not received")
+	}
+	cancel()
+
+	select {
+	case live := <-done:
+		if live {
+			t.Fatal("cancelled RTSP probe must not report live")
+		}
+	case <-time.After(500 * time.Millisecond):
+		// The old socket read deadline is 800ms. Drain it before failing so the
+		// regression test itself does not leave a probe goroutine behind.
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+		}
+		t.Fatal("RTSP probe did not cancel its in-flight connection promptly")
+	}
+}
+
+func TestWaitStreamPublishedCancelBefore200DoesNotMarkLive(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	rtsp := newFakeRTSP(t, "200 OK")
+	rtsp.beforeResponse = cancel
+	backend := &RealBackend{log: discardLogger(), whepProxy: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})}
+
+	err := backend.waitStreamPublished(ctx, portOf(t, rtsp.addr()), "reader", "secret")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("waitStreamPublished error = %v, want context.Canceled", err)
+	}
+	if backend.StreamReady() {
+		t.Fatal("cancelled probe marked the stream live after a late 200 response")
 	}
 }
 
@@ -305,12 +389,28 @@ type captureFakeADBRunner struct {
 	sdkVersion string
 	startCalls [][]string
 	onStart    func(args []string) (adb.Process, error)
+	runFn      func(args []string) ([]byte, error)
+}
+
+type captureTimeoutADBRunner struct {
+	captureFakeADBRunner
+	removeForwardCalls atomic.Int32
+}
+
+func (r *captureTimeoutADBRunner) Run(ctx context.Context, env []string, args ...string) ([]byte, error) {
+	if strings.Contains(strings.Join(args, " "), "forward --remove") {
+		r.removeForwardCalls.Add(1)
+	}
+	return r.captureFakeADBRunner.Run(ctx, env, args...)
 }
 
 func (r *captureFakeADBRunner) Run(_ context.Context, _ []string, args ...string) ([]byte, error) {
 	joined := strings.Join(args, " ")
 	if strings.Contains(joined, "getprop ro.build.version.sdk") {
 		return []byte(r.sdkVersion + "\n"), nil
+	}
+	if r.runFn != nil {
+		return r.runFn(args)
 	}
 	return []byte("ok\n"), nil
 }
@@ -489,5 +589,277 @@ func TestStartCaptureEnablesAudioOnAndroid11(t *testing.T) {
 	}
 	if !b.AudioActive() {
 		t.Fatal("expected AudioActive=true on Android 11")
+	}
+}
+
+func TestStartCaptureFinalAttemptHasDeadline(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	// Every accepted connection closes before delivering a first frame. Without a
+	// per-attempt deadline, DialStream repeats this forever until the parent ends.
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	shell := newFakeShellProc()
+	runner := &captureTimeoutADBRunner{}
+	runner.onStart = func(args []string) (adb.Process, error) { return shell, nil }
+	p := Paths{AppDest: t.TempDir(), HomeDir: t.TempDir(), TmpDir: t.TempDir()}
+	b := newBackendWithRunner(p, discardLogger(), runner, func() (int, error) {
+		return portOf(t, ln.Addr().String()), nil
+	})
+	b.finalCaptureAttemptTimeout = 40 * time.Millisecond
+
+	cfg := config.Default()
+	cfg.Device.IP = "192.168.5.20"
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	raw, first, err := b.StartCapture(ctx, cfg)
+	if raw != nil {
+		_ = raw.Close()
+		t.Fatal("timed-out capture returned a raw stream")
+	}
+	if first != nil {
+		t.Fatalf("timed-out capture returned first chunk %x", first)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("StartCapture error = %v, want context.DeadlineExceeded", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("capture returned only after the parent context expired; final attempt has no independent deadline")
+	}
+	if !shell.closed.Load() {
+		t.Fatal("scrcpy shell was not stopped after the final-attempt deadline")
+	}
+	if got := runner.removeForwardCalls.Load(); got != 1 {
+		t.Fatalf("RemoveForward calls = %d, want 1", got)
+	}
+}
+
+func TestStartCaptureForwardErrorStillRemovesForward(t *testing.T) {
+	runner := &captureTimeoutADBRunner{}
+	runner.runFn = func(args []string) ([]byte, error) {
+		if strings.Contains(strings.Join(args, " "), " forward tcp:") {
+			return nil, errors.New("forward failed after registration")
+		}
+		return []byte("ok\n"), nil
+	}
+	p := Paths{AppDest: t.TempDir(), HomeDir: t.TempDir(), TmpDir: t.TempDir()}
+	b := newBackendWithRunner(p, discardLogger(), runner, func() (int, error) { return 15555, nil })
+	cfg := config.Default()
+	cfg.Device.IP = "192.168.5.20"
+
+	raw, _, err := b.StartCapture(context.Background(), cfg)
+	if raw != nil {
+		_ = raw.Close()
+		t.Fatal("failed forward returned a raw stream")
+	}
+	if err == nil || !strings.Contains(err.Error(), "forward failed after registration") {
+		t.Fatalf("StartCapture error = %v, want forward failure", err)
+	}
+	if got := runner.removeForwardCalls.Load(); got != 1 {
+		t.Fatalf("RemoveForward calls = %d, want 1 after setup error", got)
+	}
+}
+
+func TestBackendProcessHelper(t *testing.T) {
+	kind := os.Getenv("AIRTV_TEST_HELPER_KIND")
+	if kind == "" {
+		return
+	}
+	separator := 0
+	for i, arg := range os.Args {
+		if arg == "--" {
+			separator = i
+			break
+		}
+	}
+	args := os.Args[separator+1:]
+
+	switch kind {
+	case "mediamtx":
+		data, err := os.ReadFile(args[0])
+		if err != nil {
+			t.Fatalf("helper read config: %v", err)
+		}
+		var rtspAddr string
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.HasPrefix(line, "rtspAddress: ") {
+				rtspAddr = strings.TrimSpace(strings.TrimPrefix(line, "rtspAddress: "))
+				break
+			}
+		}
+		ln, err := net.Listen("tcp", rtspAddr)
+		if err != nil {
+			t.Fatalf("helper listen RTSP: %v", err)
+		}
+		statuses := []string{"404 Not Found"}
+		if configured := os.Getenv("AIRTV_TEST_HELPER_RTSP_STATUSES"); configured != "" {
+			statuses = strings.Split(configured, ",")
+		}
+		(&fakeRTSP{ln: ln, statuses: statuses}).serve()
+	case "ffmpeg":
+		_, _ = io.Copy(io.Discard, os.Stdin)
+	}
+}
+
+func newStreamTestBackend(t *testing.T, statuses ...string) (*RealBackend, Paths) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("test executable: %v", err)
+	}
+	t.Setenv("AIRTV_TEST_HELPER_BINARY", exe)
+	if len(statuses) > 0 {
+		t.Setenv("AIRTV_TEST_HELPER_RTSP_STATUSES", strings.Join(statuses, ","))
+	}
+
+	appDest := t.TempDir()
+	binDir := filepath.Join(appDest, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatalf("mkdir helper bin: %v", err)
+	}
+	for _, name := range []string{"mediamtx", "ffmpeg"} {
+		script := "#!/bin/sh\nAIRTV_TEST_HELPER_KIND=" + name + " \"$AIRTV_TEST_HELPER_BINARY\" -test.run '^TestBackendProcessHelper$' -- \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(script), 0o700); err != nil {
+			t.Fatalf("write %s helper: %v", name, err)
+		}
+	}
+
+	p := Paths{AppDest: appDest, HomeDir: t.TempDir(), TmpDir: t.TempDir()}
+	b := newBackendWithRunner(p, discardLogger(), &captureFakeADBRunner{}, nil)
+	t.Cleanup(func() { _ = b.Stop(context.Background()) })
+	return b, p
+}
+
+func TestStartStreamReturnsPublishTimeout(t *testing.T) {
+	b, p := newStreamTestBackend(t)
+	b.streamPublishTimeout = 40 * time.Millisecond
+	b.streamPublishPoll = 5 * time.Millisecond
+
+	raw, rawWriter := io.Pipe()
+	defer rawWriter.Close()
+	defer raw.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	var readyCalls atomic.Int32
+	err := b.StartStream(ctx, config.Default(), []byte{0x00, 0x00, 0x00, 0x01, 0x67}, raw, func() {
+		readyCalls.Add(1)
+	}, nil, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("StartStream error = %v, want publish context.DeadlineExceeded", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("StartStream returned only after its parent context expired; publish timeout was not propagated")
+	}
+	if b.StreamReady() {
+		t.Fatal("unpublished stream must not be ready")
+	}
+	if got := readyCalls.Load(); got != 0 {
+		t.Fatalf("onReady calls = %d, want 0 on publish timeout", got)
+	}
+	if b.WHEPProxy() != nil {
+		t.Fatal("WHEP proxy was not cleared after publish timeout")
+	}
+	configs, globErr := filepath.Glob(filepath.Join(p.TmpDir, "mediamtx-*.yml"))
+	if globErr != nil {
+		t.Fatalf("glob runtime configs: %v", globErr)
+	}
+	if len(configs) != 0 {
+		t.Fatalf("MediaMTX config was not cleaned up: %v", configs)
+	}
+}
+
+func TestStartStreamReadyAfterRealPublish(t *testing.T) {
+	b, _ := newStreamTestBackend(t, "404 Not Found", "404 Not Found", "200 OK")
+	b.streamPublishTimeout = time.Second
+	b.streamPublishPoll = 5 * time.Millisecond
+
+	raw, rawWriter := io.Pipe()
+	defer rawWriter.Close()
+	defer raw.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	var readyCalls atomic.Int32
+	var parentActiveAtReady atomic.Bool
+	var streamLiveAtReady atomic.Bool
+	err := b.StartStream(ctx, config.Default(), []byte{0x00, 0x00, 0x00, 0x01, 0x67}, raw, func() {
+		readyCalls.Add(1)
+		parentActiveAtReady.Store(ctx.Err() == nil)
+		streamLiveAtReady.Store(b.StreamReady())
+		cancel()
+	}, nil, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("StartStream error = %v, want test-triggered context.Canceled", err)
+	}
+	if got := readyCalls.Load(); got != 1 {
+		t.Fatalf("onReady calls = %d, want exactly 1", got)
+	}
+	if !parentActiveAtReady.Load() {
+		t.Fatal("parent context had expired before real publish readiness")
+	}
+	if !streamLiveAtReady.Load() {
+		t.Fatal("StreamReady was false when onReady fired")
+	}
+	if b.StreamReady() {
+		t.Fatal("StreamReady remained true after StartStream cleanup")
+	}
+	if b.WHEPProxy() != nil {
+		t.Fatal("WHEP proxy remained installed after StartStream cleanup")
+	}
+}
+
+func TestStartStreamCancelDoesNotCallReady(t *testing.T) {
+	b, _ := newStreamTestBackend(t)
+	b.streamPublishTimeout = 3 * time.Second
+	b.streamPublishPoll = 5 * time.Millisecond
+
+	raw, rawWriter := io.Pipe()
+	defer rawWriter.Close()
+	defer raw.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	timer := time.AfterFunc(50*time.Millisecond, cancel)
+	defer timer.Stop()
+	defer cancel()
+
+	var readyCalls atomic.Int32
+	err := b.StartStream(ctx, config.Default(), []byte{0x00, 0x00, 0x00, 0x01, 0x67}, raw, func() {
+		readyCalls.Add(1)
+	}, nil, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("StartStream error = %v, want context.Canceled", err)
+	}
+	if got := readyCalls.Load(); got != 0 {
+		t.Fatalf("onReady calls = %d, want 0 after cancellation", got)
+	}
+	if b.StreamReady() {
+		t.Fatal("cancelled stream remained ready")
+	}
+	if b.WHEPProxy() != nil {
+		t.Fatal("WHEP proxy remained installed after cancellation")
+	}
+}
+
+func TestStopStreamResourcesClearsStreamLive(t *testing.T) {
+	b := &RealBackend{streamLive: true}
+	b.stopStreamResources()
+	b.mu.RLock()
+	live := b.streamLive
+	b.mu.RUnlock()
+	if live {
+		t.Fatal("stopStreamResources left streamLive=true")
 	}
 }

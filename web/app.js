@@ -10,6 +10,7 @@ import {
   formatStatsHUD,
 } from "./state.mjs";
 import { MSEHLSPlayer, isMSEHLSSupported } from "./hlsplayer.mjs";
+import { apiRequest } from "./api.mjs";
 
 // Marks requests made by this page. A cross-site page cannot set a custom header
 // without a CORS preflight, so the backend accepts writes carrying it even when the
@@ -17,6 +18,7 @@ import { MSEHLSPlayer, isMSEHLSSupported } from "./hlsplayer.mjs";
 const CLIENT_HEADER = { "X-AirTV-Client": "web" };
 
 const POLL_INTERVAL_MS = 2000;
+const STATUS_REQUEST_TIMEOUT_MS = 5000;
 const ICE_GATHER_TIMEOUT_MS = 1500;
 const WEBRTC_START_TIMEOUT_MS = 8000;
 // How long a WebRTC failure suppresses further attempts before trying again.
@@ -247,48 +249,6 @@ function hideElement(el) {
 function showAlert(el, text) {
   el.textContent = text;
   el.hidden = false;
-}
-
-async function apiRequest(url, options = {}) {
-  const init = {
-    credentials: "same-origin",
-    headers: {
-      Accept: "application/json",
-      ...CLIENT_HEADER,
-      ...(options.body ? { "Content-Type": "application/json" } : {}),
-      ...(options.headers || {}),
-    },
-    ...options,
-  };
-  let resp;
-  try {
-    resp = await fetch(url, init);
-  } catch {
-    const err = new Error("网络请求失败，请检查 NAS 服务是否在线");
-    err.code = "network_error";
-    throw err;
-  }
-
-  let data = null;
-  const contentType = resp.headers.get("content-type") || "";
-  if (contentType.includes("application/json")) {
-    try {
-      data = await resp.json();
-    } catch {
-      data = null;
-    }
-  }
-
-  if (!resp.ok) {
-    const errObj = data && data.error ? data.error : null;
-    const err = new Error(
-      (errObj && errObj.message) || `请求失败（HTTP ${resp.status}）`
-    );
-    err.status = resp.status;
-    err.code = (errObj && errObj.code) || `http_${resp.status}`;
-    throw err;
-  }
-  return data;
 }
 
 function normalizeRelativeUrl(raw, fallback) {
@@ -735,7 +695,7 @@ function renderVideoOverlay() {
   if (!status) {
     dom.videoOverlayCard.dataset.tone = "neutral";
     dom.videoOverlayTitle.textContent = "未获取到服务状态";
-    dom.videoOverlayDetail.textContent = "正在连接 AIR_TV 后端服务。";
+    dom.videoOverlayDetail.textContent = "正在连接电视投屏后端服务。";
     dom.btnOverlayRetry.hidden = true;
     dom.btnOverlaySettings.hidden = true;
     return;
@@ -1101,7 +1061,9 @@ async function pollStatus() {
   }
   appState.pollInFlight = true;
   try {
-    const status = await apiRequest("./api/v1/status");
+    const status = await apiRequest("./api/v1/status", {
+      timeoutMs: STATUS_REQUEST_TIMEOUT_MS,
+    });
     hideElement(dom.videoAlert);
     renderStatus(status);
   } catch (err) {
@@ -1750,7 +1712,9 @@ function watchUpdateRestart(targetVersion) {
   const deadline = Date.now() + 90000;
   const tick = async () => {
     try {
-      const status = await apiRequest("./api/v1/status");
+      const status = await apiRequest("./api/v1/status", {
+        timeoutMs: STATUS_REQUEST_TIMEOUT_MS,
+      });
       const running = status?.version || "";
       if (running && running !== "dev" && running !== appState.preUpdateVersion) {
         showFeedback(dom.updateFeedback, `已更新到 v${running}，正在刷新页面…`, true);

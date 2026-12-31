@@ -82,6 +82,22 @@ func TestContentSecurityPolicy(t *testing.T) {
 	}
 }
 
+func TestAPIRequestModuleEmbedded(t *testing.T) {
+	h := Handler()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api.mjs", nil))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api.mjs: status = %d, want 200", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Type"); !strings.Contains(got, "text/javascript") {
+		t.Errorf("GET /api.mjs: Content-Type = %q, want text/javascript", got)
+	}
+	if !strings.Contains(rec.Body.String(), "export async function apiRequest") {
+		t.Error("GET /api.mjs did not return the request module")
+	}
+}
+
 func TestIndexHasSections(t *testing.T) {
 	h := Handler()
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -94,6 +110,8 @@ func TestIndexHasSections(t *testing.T) {
 
 	body := rec.Body.String()
 	required := []string{
+		`<title>电视投屏</title>`,
+		`<span class="brand-name">电视投屏</span>`,
 		`id="status-bar"`,
 		`id="video-section"`,
 		`<video`,
@@ -202,11 +220,57 @@ func TestPageSendsClientHeaderOnWrites(t *testing.T) {
 	for _, call := range []string{
 		"headers: {\n        ...CLIENT_HEADER,", // WHEP POST
 		"headers: CLIENT_HEADER,",               // WHEP DELETE
-		"...CLIENT_HEADER,",                     // apiRequest
 	} {
 		if !strings.Contains(src, call) {
 			t.Errorf("app.js missing header wiring %q", call)
 		}
+	}
+
+	data, err = assets.ReadFile("api.mjs")
+	if err != nil {
+		t.Fatalf("read api.mjs: %v", err)
+	}
+	apiSrc := string(data)
+	for _, want := range []string{
+		`const CLIENT_HEADER = { "X-AirTV-Client": "web" };`,
+		`Accept: "application/json",`,
+		`...CLIENT_HEADER,`,
+		`{ "Content-Type": "application/json" }`,
+	} {
+		if !strings.Contains(apiSrc, want) {
+			t.Errorf("api.mjs missing request header wiring %q", want)
+		}
+	}
+}
+
+func TestStatusRequestsHaveTimeout(t *testing.T) {
+	data, err := assets.ReadFile("app.js")
+	if err != nil {
+		t.Fatalf("read app.js: %v", err)
+	}
+	src := string(data)
+	const prefix = `apiRequest("./api/v1/status"`
+	calls := 0
+	for offset := 0; offset < len(src); {
+		rel := strings.Index(src[offset:], prefix)
+		if rel < 0 {
+			break
+		}
+		start := offset + rel
+		args := start + len(prefix)
+		end := strings.Index(src[args:], ")")
+		if end < 0 {
+			t.Fatalf("unterminated status request at byte %d", start)
+		}
+		call := src[start : args+end]
+		if !strings.Contains(call, "timeoutMs: STATUS_REQUEST_TIMEOUT_MS") {
+			t.Errorf("status request lacks STATUS_REQUEST_TIMEOUT_MS: %s", call)
+		}
+		calls++
+		offset = args + end + 1
+	}
+	if calls == 0 {
+		t.Fatal("app.js has no status requests")
 	}
 }
 

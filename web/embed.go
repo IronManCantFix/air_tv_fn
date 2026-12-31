@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-//go:embed index.html app.css app.js state.mjs hlsplayer.mjs
+//go:embed index.html app.css app.js api.mjs state.mjs hlsplayer.mjs
 var assets embed.FS
 
 const contentSecurityPolicy = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'self'; base-uri 'self'"

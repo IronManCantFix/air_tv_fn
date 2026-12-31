@@ -46,9 +46,13 @@ func (b *integrationBackend) StartStream(
 	cfg config.Config,
 	firstChunk []byte,
 	raw io.ReadCloser,
+	onReady func(),
 	onMetrics func(pipeline.StreamMetrics),
 	onResolutionChange func(),
 ) error {
+	if onReady != nil {
+		onReady()
+	}
 	if onMetrics != nil {
 		onMetrics(pipeline.StreamMetrics{
 			ActualWidth:  1920,

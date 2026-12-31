@@ -273,7 +273,7 @@ verify_staged_package() {
   # Validate required manifest keys and forbid disallowed fields.
   local expected_kv=(
     "appname=airtv"
-    "display_name=AIR_TV"
+    "display_name=电视投屏"
     "platform=x86"
     "source=thirdparty"
     "desktop_uidir=ui"

@@ -23,7 +23,7 @@
 | 检查项 | 预期标准 | 实测结果 | 状态 |
 |---|---|---|---|
 | FPK 安装 | 流水线生成的 `x86` FPK 在 fnOS 应用中心成功安装 | _待填写_ | `PENDING` |
-| 桌面入口 | 桌面出现 `AIR_TV`（`airtv.main`），经统一网关 `/app/airtv` 与 `airtv.sock` 打开，不开放固定 TCP 端口 | _待填写_ | `PENDING` |
+| 桌面入口 | 桌面出现 `电视投屏`（`airtv.main`），经统一网关 `/app/airtv` 与 `airtv.sock` 打开，不开放固定 TCP 端口 | _待填写_ | `PENDING` |
 | 多用户访问（`allUsers=true`） | 管理员与普通已登录 fnOS 用户均可正常打开与使用 | _待填写_ | `PENDING` |
 | `cmd/main start/stop/status` | 启动、停止正常；停止后 `status` 退出码为 `3`；无残留子进程 | _待填写_ | `PENDING` |
 | 应用升级 | 升级安装后 `$TRIM_PKGETC/config.json`、`ha-token` 与共享目录截图完整保留 | _待填写_ | `PENDING` |
